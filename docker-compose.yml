@@ -8,6 +8,7 @@ services:
     restart: always
     environment:
       - PYTHONPATH=/app
+      - CORS_ORIGINS=${CORS_ORIGINS:-*}
       - LLM_PROVIDER=${LLM_PROVIDER}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
       - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-chat}

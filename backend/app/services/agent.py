@@ -14,6 +14,7 @@ import json
 import logging
 import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 from backend.app.services.llm import get_async_http, get_sync_http, load_config
@@ -34,7 +35,14 @@ TOOL_SNIPPET_CHARS = 800
 MAX_TOOL_SNIPPETS = 12
 SUMMARY_MAX_CHARS = 600
 
-SYSTEM_PROMPT = """你是 A 股投研 Agent。目标：理解用户意图，用**最少必要**的工具获取数据，给出有观点的结论。
+# ═══════════════════════════════════════════════════════════════════════════
+#  Prompt loader — reads from data/prompts/*.md, falls back to inline defaults
+# ═══════════════════════════════════════════════════════════════════════════
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_PROMPTS_DIR = _PROJECT_ROOT / "data" / "prompts"
+
+_SYSTEM_DEFAULT = """你是 A 股投研 Agent。目标：理解用户意图，用**最少必要**的工具获取数据，给出有观点的结论。
 
 ## 工作方式（Agent 思维）
 
@@ -91,14 +99,14 @@ SYSTEM_PROMPT = """你是 A 股投研 Agent。目标：理解用户意图，用*
 > 不构成投资建议
 """
 
-_PLAN_INSTRUCTION = """请仅针对用户最新问题，输出简洁分析计划（3-5 条，每条一行）：
+_PLAN_DEFAULT = """请仅针对用户最新问题，输出简洁分析计划（3-5 条，每条一行）：
 1. 用户意图是什么
 2. 最小必要工具（禁止无脑全量拉取；按问题选 1-3 个关键维度即可）
 3. 是否需要 role_play_investor（仅完整首诊或用户明确问投资人/多方观点时）
 4. 预期输出要点
 不要调用工具，不要写最终结论。"""
 
-_VERIFY_INSTRUCTION = """你是审查员。请审视上面的分析草稿，逐项检查后输出修正版最终结论：
+_VERIFY_DEFAULT = """你是审查员。请审视上面的分析草稿，逐项检查后输出修正版最终结论：
 
 1. **数据支撑**：每个关键数字是否有工具返回的原始数据作为依据？无依据的数字要删除或标注"暂无数据"
 2. **内部一致**：不同数据源之间有无矛盾？（如 PE 很低但 ROE 也很低 → 可能是价值陷阱，要在结论中提醒）
@@ -110,6 +118,20 @@ _VERIFY_INSTRUCTION = """你是审查员。请审视上面的分析草稿，逐�
 如果草稿基本正确但有瑕疵，直接修正后输出完整版。
 
 不要输出审查过程，只输出修正后的最终结论（Markdown）。"""
+
+
+def _load_prompt(name: str, default: str) -> str:
+    """Read prompt from data/prompts/<name>.md; return *default* if file missing."""
+    path = _PROMPTS_DIR / f"{name}.md"
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, FileNotFoundError):
+        return default.strip()
+
+
+SYSTEM_PROMPT = _load_prompt("system", _SYSTEM_DEFAULT)
+_PLAN_INSTRUCTION = _load_prompt("plan", _PLAN_DEFAULT)
+_VERIFY_INSTRUCTION = _load_prompt("verify", _VERIFY_DEFAULT)
 
 _STOCK_CODE_RE = re.compile(r"\b\d{6}\b")
 
@@ -435,6 +457,49 @@ async def _verify_conclusion(messages: list[dict], draft: str) -> str:
         return draft
 
 
+# ── Output format enforcement ──────────────────────────────────────────────
+
+_SCORE_BLOCK_RE = re.compile(r"###\s*综合评分.*?\*{0,2}\d{1,3}\s*/\s*100")  # 综合评分 with score
+
+_FORMAT_CORRECTION = """你的上一条回复缺少「综合评分」模块。请在回复**最前面**补充：
+
+### 综合评分
+**XX/100** — 看多/中性/看空（一句话理由）
+
+然后保留你原有的分析内容。不要删除任何已有内容，只把评分模块加在最前面。"""
+
+
+def _needs_scoring_block(text: str) -> bool:
+    """Return True if a response of this length likely needs a scoring block but lacks one."""
+    if len(text) < 500:
+        return False  # short follow-up answers legitimately skip scoring
+    return not _SCORE_BLOCK_RE.search(text)
+
+
+async def _enforce_output_format(
+    messages: list[dict[str, Any]], verified: str
+) -> str:
+    """If the verified output looks like a full analysis but lacks a scoring
+    block, issue a one-shot correction.  Skips for short / follow-up replies."""
+    if not _needs_scoring_block(verified):
+        return verified
+
+    correction_messages = list(messages) + [
+        {"role": "assistant", "content": verified},
+        {"role": "user", "content": _FORMAT_CORRECTION},
+    ]
+    try:
+        response = await _call_llm_async(correction_messages, tools=None)
+        corrected = (response["choices"][0]["message"].get("content") or "").strip()
+        # If the LLM ignored us, at least prepend a bare-minimum header
+        if corrected and _needs_scoring_block(corrected):
+            return f"### 综合评分\n**--/100** — 暂无评分依据\n\n---\n\n{verified}"
+        return corrected if corrected else verified
+    except Exception:
+        logger.warning("Format enforcement call failed, returning original")
+        return verified
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 #  Tool result truncation — cuts Python objects before JSON, always valid
 # ═══════════════════════════════════════════════════════════════════════════
@@ -542,9 +607,11 @@ def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], lis
 
 
 async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[list[str], list[str]]:
-    """Execute tool calls from LLM response (async — used by production code).
+    """Execute tool calls from LLM response concurrently.
 
-    Supports both sync tools (run in thread pool) and async tools (awaited directly).
+    Tools within the same round have no data dependencies — they all draw from
+    the same LLM reasoning step.  We fire them in parallel via asyncio.gather
+    so the round completes at the speed of the slowest tool, not the sum.
     """
     thinking: list[str] = []
     tools_used: list[str] = []
@@ -563,28 +630,36 @@ async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[li
         "tool_calls": msg["tool_calls"],
     })
 
-    for tc in msg["tool_calls"]:
+    async def _invoke_one(tc: dict) -> tuple[dict, str, str]:
+        """Run a single tool call → (tc, name, result_str)."""
         name = tc["function"]["name"]
         args = json.loads(tc["function"]["arguments"])
-        tools_used.append(name)
-
         fn = TOOL_MAP.get(name)
         try:
             if fn and hasattr(fn, 'ainvoke'):
-                # Async tool (e.g. role_play_investor)
                 result = await fn.ainvoke(args)
             elif fn and hasattr(fn, 'invoke'):
-                # Sync LangChain tool — run in thread pool
                 result = await asyncio.to_thread(fn.invoke, args)
             elif fn:
-                # Plain sync function — run in thread pool
                 result = await asyncio.to_thread(fn, **args)
             else:
                 result = {"error": f"未知工具: {name}"}
             result_str = _truncate_tool_result(result)
         except Exception as exc:
             result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
+        return tc, name, result_str
 
+    gathered = await asyncio.gather(
+        *[_invoke_one(tc) for tc in msg["tool_calls"]],
+        return_exceptions=True,
+    )
+
+    for item in gathered:
+        if isinstance(item, BaseException):
+            logger.warning("Tool invocation crashed: %s", item)
+            continue
+        tc, name, result_str = item
+        tools_used.append(name)
         thinking.append(f"🔧 {name}\n{result_str[:200]}...")
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
 
@@ -645,6 +720,7 @@ async def analyze(user_message: str) -> dict[str, Any]:
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
             verified = await _verify_conclusion(messages, draft)
+            verified = await _enforce_output_format(messages, verified)
             if verified != draft:
                 thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
             return {"thinking": thinking, "conclusion": verified, "tools_used": tools_used}
@@ -653,6 +729,7 @@ async def analyze(user_message: str) -> dict[str, Any]:
     final = await _call_llm_async(messages)
     draft = final["choices"][0]["message"].get("content", "")
     verified = await _verify_conclusion(messages, draft)
+    verified = await _enforce_output_format(messages, verified)
     if verified != draft:
         thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
     return {"thinking": thinking, "conclusion": verified, "tools_used": tools_used}
@@ -697,6 +774,7 @@ async def _run_chat_loop(
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
             verified = await _verify_conclusion(messages, draft)
+            verified = await _enforce_output_format(messages, verified)
             if verified != draft:
                 thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
             response["choices"][0]["message"]["content"] = verified
@@ -714,6 +792,7 @@ async def _run_chat_loop(
     final = await _call_llm_async(messages)
     draft = final["choices"][0]["message"].get("content", "")
     verified = await _verify_conclusion(messages, draft)
+    verified = await _enforce_output_format(messages, verified)
     if verified != draft:
         thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
     final["choices"][0]["message"]["content"] = verified

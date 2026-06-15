@@ -5,6 +5,7 @@
   /api/chat    — 多轮对话（有记忆）
 """
 
+import os
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -39,10 +40,24 @@ app = FastAPI(
     version="2.3.0",
 )
 
+# CORS: 当 CORS_ORIGINS="*" 时，allow_credentials 必须为 False（W3C 规范）；
+# 仅当配置了具体域名时才允许携带 Cookie（visitor_id）。
+# 当前部署模式下前端通过 Nginx/Vite proxy 同源访问，CORS 实际不触发；
+# 此配置为未来跨域部署预留。
+_cors_origins_raw = os.getenv("CORS_ORIGINS", "*").strip()
+if _cors_origins_raw == "*":
+    _cors_origins = ["*"]
+    _cors_credentials = False
+else:
+    _cors_origins = [o.strip() for o in _cors_origins_raw.split(",") if o.strip()]
+    _cors_credentials = True
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], allow_credentials=True,
-    allow_methods=["*"], allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
