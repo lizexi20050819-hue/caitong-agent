@@ -3,26 +3,27 @@
 Supports:
   - analyze: one-shot full analysis
   - chat: multi-turn conversation, agent remembers context
+
+All public functions are async — safe for concurrent multi-user deployments.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import uuid
 from typing import Any
 
-import httpx
-
-from backend.app.services.llm import load_config
+from backend.app.services.llm import get_async_http, get_sync_http, load_config
 from backend.app.services.session_store import (
-    delete_session,
-    list_sessions,
-    load_session,
-    save_session,
+    async_delete_session,
+    async_list_sessions,
+    async_load_session,
+    async_save_session,
+    async_ui_messages,
     session_status,
-    ui_messages,
 )
 from backend.app.services.tools import TOOL_MAP, TOOL_SCHEMAS
 
@@ -161,23 +162,6 @@ def _session_has_stock_context(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _finish_with_refusal(
-    conv_id: str,
-    messages: list[dict[str, Any]],
-    visitor_id: str,
-    reply_text: str,
-) -> dict[str, Any]:
-    messages.append({"role": "assistant", "content": reply_text})
-    save_session(conv_id, messages, visitor_id)
-    return {
-        "conversation_id": conv_id,
-        "response": reply_text,
-        "thinking": [],
-        "tools_used": [],
-        "status": "ready",
-    }
-
-
 def _latest_user_message(messages: list[dict[str, Any]]) -> str:
     for msg in reversed(messages):
         if msg.get("role") == "user":
@@ -195,14 +179,70 @@ def _needs_plan(messages: list[dict[str, Any]]) -> bool:
     return True
 
 
-def _create_plan(messages: list[dict[str, Any]]) -> tuple[list[str], str]:
-    """One-shot planning call; returns UI thinking steps and plan text for the first tool round."""
-    plan_messages = messages + [{"role": "user", "content": _PLAN_INSTRUCTION}]
-    response = _call_llm(plan_messages, tools=None)
-    plan = (response["choices"][0]["message"].get("content") or "").strip()
-    if not plan:
-        return [], ""
-    return [f"📋 计划\n{plan}"], plan
+def _append_assistant_reply(response: dict, messages: list[dict]) -> None:
+    """Persist final assistant text when this turn has no tool_calls."""
+    msg = response["choices"][0]["message"]
+    if msg.get("tool_calls"):
+        return
+    messages.append({"role": "assistant", "content": msg.get("content") or ""})
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  LLM helpers — sync (for tests / sync helpers) + async (for production)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _call_llm(messages: list[dict], tools: list[dict] | None = None) -> dict:
+    """Call DeepSeek/OpenAI API (sync — used by sync helpers and tests)."""
+    config = load_config()
+    if config is None:
+        raise RuntimeError("未配置 LLM API Key")
+
+    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": config["model"], "messages": messages,
+        "temperature": 0.3, "max_tokens": 4096,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    resp = get_sync_http().post(
+        url,
+        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+async def _call_llm_async(messages: list[dict], tools: list[dict] | None = None) -> dict:
+    """Call DeepSeek/OpenAI API (async — used by production code)."""
+    config = load_config()
+    if config is None:
+        raise RuntimeError("未配置 LLM API Key")
+
+    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": config["model"], "messages": messages,
+        "temperature": 0.3, "max_tokens": 4096,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+
+    resp = await get_async_http().post(
+        url,
+        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+        json=payload,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Context compaction — sync (for tests) + async (for production)
+# ═══════════════════════════════════════════════════════════════════════════
 
 
 def _compact_context(
@@ -213,7 +253,6 @@ def _compact_context(
 
     Returns (messages, compacted).
     """
-    # 找到所有带 tool_calls 的 assistant 消息位置（每轮工具调用的起点）
     tool_round_starts = [
         i for i, m in enumerate(messages)
         if m.get("role") == "assistant" and m.get("tool_calls")
@@ -222,7 +261,6 @@ def _compact_context(
     if len(tool_round_starts) <= max_tool_rounds:
         return messages, False
 
-    # 保留最近 max_tool_rounds 轮，压缩更早的内容
     cut_idx = tool_round_starts[-max_tool_rounds]
 
     system_msg = messages[0] if messages and messages[0].get("role") == "system" else None
@@ -288,7 +326,99 @@ def _build_compaction_summary(old_messages: list[dict[str, Any]]) -> str:
         return "此前已获取相关数据（摘要生成失败）。"
 
 
-def _verify_conclusion(messages: list[dict], draft: str) -> str:
+async def _compact_context_async(
+    messages: list[dict[str, Any]],
+    max_tool_rounds: int = MAX_TOOL_ROUNDS_KEPT,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Async: compress early tool rounds into an LLM summary."""
+    tool_round_starts = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+
+    if len(tool_round_starts) <= max_tool_rounds:
+        return messages, False
+
+    cut_idx = tool_round_starts[-max_tool_rounds]
+    system_msg = messages[0] if messages and messages[0].get("role") == "system" else None
+    old_section = messages[1:cut_idx] if system_msg else messages[:cut_idx]
+    recent_section = messages[cut_idx:]
+
+    summary = await _build_compaction_summary_async(old_section)
+
+    rebuilt: list[dict[str, Any]] = []
+    if system_msg:
+        rebuilt.append(system_msg)
+    rebuilt.append({
+        "role": "user",
+        "content": f"【上下文摘要 — 此前对话中已获取的数据】\n{summary}",
+    })
+    rebuilt.append({
+        "role": "assistant",
+        "content": "好的，我已了解此前获取的所有数据。请继续分析。",
+    })
+    rebuilt.extend(recent_section)
+
+    return rebuilt, True
+
+
+async def _build_compaction_summary_async(old_messages: list[dict[str, Any]]) -> str:
+    """Async: Extract key data from old messages via lightweight LLM summarization."""
+    user_questions: list[str] = []
+    tool_snippets: list[str] = []
+
+    for m in old_messages:
+        if m.get("role") == "user":
+            content = (m.get("content") or "").strip()
+            if content and len(content) > 2:
+                user_questions.append(content[:120])
+        elif m.get("role") == "tool":
+            content = (m.get("content") or "").strip()
+            if content:
+                tool_snippets.append(content[:TOOL_SNIPPET_CHARS])
+
+    if not tool_snippets:
+        return "此前无工具数据。"
+
+    q_text = " | ".join(user_questions[-5:])
+    t_text = "\n---\n".join(tool_snippets[-MAX_TOOL_SNIPPETS:])
+
+    summary_prompt = (
+        f"请用 {SUMMARY_MAX_CHARS} 字以内总结以下数据中的关键信息。"
+        "按工具类型分组，保留所有关键数字（PE/PB/ROE/负债率/北向持股比例/评级等），"
+        "禁止编造：\n\n"
+        f"用户曾问：{q_text}\n\n"
+        f"工具返回数据（节选）：\n{t_text}"
+    )
+
+    try:
+        response = await _call_llm_async(
+            [{"role": "user", "content": summary_prompt}],
+            tools=None,
+        )
+        summary = (response["choices"][0]["message"].get("content") or "").strip()
+        return summary if summary else "此前已获取相关数据，详见后续分析。"
+    except Exception:
+        logger.warning("Compaction summary call failed")
+        return "此前已获取相关数据（摘要生成失败）。"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Agent core — plan, verify, execute
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+async def _create_plan(messages: list[dict[str, Any]]) -> tuple[list[str], str]:
+    """One-shot planning call; returns UI thinking steps and plan text for the first tool round."""
+    plan_messages = messages + [{"role": "user", "content": _PLAN_INSTRUCTION}]
+    response = await _call_llm_async(plan_messages, tools=None)
+    plan = (response["choices"][0]["message"].get("content") or "").strip()
+    if not plan:
+        return [], ""
+    return [f"📋 计划\n{plan}"], plan
+
+
+async def _verify_conclusion(messages: list[dict], draft: str) -> str:
     """Self-reflection pass: review data sufficiency, consistency, and scoring."""
     if not draft or not draft.strip():
         return draft
@@ -297,7 +427,7 @@ def _verify_conclusion(messages: list[dict], draft: str) -> str:
         {"role": "user", "content": _VERIFY_INSTRUCTION},
     ]
     try:
-        response = _call_llm(verify_messages, tools=None)
+        response = await _call_llm_async(verify_messages, tools=None)
         verified = (response["choices"][0]["message"].get("content") or "").strip()
         return verified if verified else draft
     except Exception:
@@ -305,46 +435,77 @@ def _verify_conclusion(messages: list[dict], draft: str) -> str:
         return draft
 
 
-def _append_assistant_reply(response: dict, messages: list[dict]) -> None:
-    """Persist final assistant text when this turn has no tool_calls."""
-    msg = response["choices"][0]["message"]
-    if msg.get("tool_calls"):
-        return
-    messages.append({"role": "assistant", "content": msg.get("content") or ""})
+# ═══════════════════════════════════════════════════════════════════════════
+#  Tool result truncation — cuts Python objects before JSON, always valid
+# ═══════════════════════════════════════════════════════════════════════════
+
+TOOL_RESULT_MAX_CHARS = 2000
 
 
-def _call_llm(messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """Call DeepSeek/OpenAI API."""
-    config = load_config()
-    if config is None:
-        raise RuntimeError("未配置 LLM API Key")
+def _truncate_value(value: Any, budget: int = 2000) -> Any:
+    """Recursively truncate a value to stay within a rough character budget.
 
-    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    payload: dict[str, Any] = {
-        "model": config["model"], "messages": messages,
-        "temperature": 0.3, "max_tokens": 2048,
-    }
-    if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+    - dicts: keep all keys; lists >5 → head 1 + tail 4; strings >200 → 200 chars
+    - Never slices raw JSON — the caller serializes the result, so output is always valid.
+    """
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, val in value.items():
+            if isinstance(val, list) and len(val) > 5:
+                result[key] = val[:1] + val[-4:]
+                result[f"_{key}_count"] = f"共{len(val)}条，保留首尾"
+            elif isinstance(val, str) and len(val) > 200:
+                result[key] = val[:200] + "..."
+            elif isinstance(val, dict):
+                result[key] = _truncate_value(val, budget // max(len(value), 1))
+            else:
+                result[key] = val
+        return result
+    elif isinstance(value, list) and len(value) > 5:
+        return value[:1] + value[-4:] + [f"...共{len(value)}条"]
+    elif isinstance(value, str) and len(value) > 200:
+        return value[:200] + "..."
+    return value
 
-    resp = httpx.Client(proxy=None, trust_env=False, timeout=120).post(
-        url,
-        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
-        json=payload,
-    )
-    resp.raise_for_status()
-    return resp.json()
+
+def _truncate_tool_result(result: Any, max_chars: int = TOOL_RESULT_MAX_CHARS) -> str:
+    """Serialize tool result to JSON. If over max_chars, truncate the Python
+    object first (guarantees valid JSON), then fall back to UTF-8-safe slicing."""
+    result_str = json.dumps(result, ensure_ascii=False, default=str)
+    if len(result_str) <= max_chars:
+        return result_str
+
+    # Intelligent truncation on dicts before re-serializing
+    if isinstance(result, dict):
+        truncated = _truncate_value(result, max_chars)
+        result_str = json.dumps(truncated, ensure_ascii=False, default=str)
+        if len(result_str) <= max_chars:
+            return result_str
+
+    # Fallback: byte-level truncation at a safe UTF-8 boundary
+    raw = result_str.encode("utf-8")
+    if len(raw) <= max_chars - 20:
+        return result_str
+    # Slice at byte boundary, then decode dropping any incomplete trailing char
+    safe = raw[: max_chars - 20].decode("utf-8", errors="ignore")
+    return safe + "…(截断)"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Tool execution — sync (tests) + async (production)
+# ═══════════════════════════════════════════════════════════════════════════
 
 
 def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], list[str]]:
-    """Execute tool calls from LLM response. Returns (thinking_steps, tool_names)."""
+    """Execute tool calls from LLM response (sync — used by tests).
+
+    Returns (thinking_steps, tool_names).
+    """
     thinking: list[str] = []
     tools_used: list[str] = []
     choice = response["choices"][0]
     msg = choice["message"]
 
-    # 仅记录调工具前的中间说明；最终回复正文走 response，避免在 thinking 里重复一遍
     if msg.get("content") and msg.get("tool_calls"):
         thinking.append(f"💭 推理\n{msg['content']}")
 
@@ -370,12 +531,9 @@ def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], lis
                 result = fn(**args)
             else:
                 result = {"error": f"未知工具: {name}"}
-            result_str = json.dumps(result, ensure_ascii=False, default=str)
+            result_str = _truncate_tool_result(result)
         except Exception as exc:
             result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
-
-        if len(result_str) > 2000:
-            result_str = result_str[:2000] + '...(truncated)'
 
         thinking.append(f"🔧 {name}\n{result_str[:200]}...")
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
@@ -383,7 +541,79 @@ def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], lis
     return thinking, tools_used
 
 
-def analyze(user_message: str) -> dict[str, Any]:
+async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[list[str], list[str]]:
+    """Execute tool calls from LLM response (async — used by production code).
+
+    Supports both sync tools (run in thread pool) and async tools (awaited directly).
+    """
+    thinking: list[str] = []
+    tools_used: list[str] = []
+    choice = response["choices"][0]
+    msg = choice["message"]
+
+    if msg.get("content") and msg.get("tool_calls"):
+        thinking.append(f"💭 推理\n{msg['content']}")
+
+    if not msg.get("tool_calls"):
+        return thinking, tools_used
+
+    messages.append({
+        "role": "assistant",
+        "content": msg.get("content") or "",
+        "tool_calls": msg["tool_calls"],
+    })
+
+    for tc in msg["tool_calls"]:
+        name = tc["function"]["name"]
+        args = json.loads(tc["function"]["arguments"])
+        tools_used.append(name)
+
+        fn = TOOL_MAP.get(name)
+        try:
+            if fn and hasattr(fn, 'ainvoke'):
+                # Async tool (e.g. role_play_investor)
+                result = await fn.ainvoke(args)
+            elif fn and hasattr(fn, 'invoke'):
+                # Sync LangChain tool — run in thread pool
+                result = await asyncio.to_thread(fn.invoke, args)
+            elif fn:
+                # Plain sync function — run in thread pool
+                result = await asyncio.to_thread(fn, **args)
+            else:
+                result = {"error": f"未知工具: {name}"}
+            result_str = _truncate_tool_result(result)
+        except Exception as exc:
+            result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+        thinking.append(f"🔧 {name}\n{result_str[:200]}...")
+        messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
+
+    return thinking, tools_used
+
+
+async def _finish_with_refusal(
+    conv_id: str,
+    messages: list[dict[str, Any]],
+    visitor_id: str,
+    reply_text: str,
+) -> dict[str, Any]:
+    messages.append({"role": "assistant", "content": reply_text})
+    await async_save_session(conv_id, messages, visitor_id)
+    return {
+        "conversation_id": conv_id,
+        "response": reply_text,
+        "thinking": [],
+        "tools_used": [],
+        "status": "ready",
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Public API — all async
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+async def analyze(user_message: str) -> dict[str, Any]:
     """一次性完整分析。"""
     if refusal := off_topic_reply(user_message):
         return {"thinking": [], "conclusion": refusal, "tools_used": []}
@@ -397,7 +627,7 @@ def analyze(user_message: str) -> dict[str, Any]:
 
     plan_hint = ""
     if _needs_plan(messages):
-        plan_steps, plan_hint = _create_plan(messages)
+        plan_steps, plan_hint = await _create_plan(messages)
         thinking.extend(plan_steps)
 
     for round_i in range(6):
@@ -407,30 +637,28 @@ def analyze(user_message: str) -> dict[str, Any]:
                 "role": "user",
                 "content": f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}",
             }]
-        response = _call_llm(llm_messages, TOOL_SCHEMAS)
-        new_thinking, new_tools = _execute_tools(response, messages)
+        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        new_thinking, new_tools = await _execute_tools_async(response, messages)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
 
-        # If LLM responded without tool calls, verify then return
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
-            verified = _verify_conclusion(messages, draft)
+            verified = await _verify_conclusion(messages, draft)
             if verified != draft:
                 thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
             return {"thinking": thinking, "conclusion": verified, "tools_used": tools_used}
 
-    # Force conclusion
     messages.append({"role": "user", "content": "请基于以上数据给出最终分析结论。"})
-    final = _call_llm(messages)
+    final = await _call_llm_async(messages)
     draft = final["choices"][0]["message"].get("content", "")
-    verified = _verify_conclusion(messages, draft)
+    verified = await _verify_conclusion(messages, draft)
     if verified != draft:
         thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
     return {"thinking": thinking, "conclusion": verified, "tools_used": tools_used}
 
 
-def _run_chat_loop(
+async def _run_chat_loop(
     conv_id: str,
     messages: list[dict[str, Any]],
     visitor_id: str = "",
@@ -442,17 +670,16 @@ def _run_chat_loop(
     thinking: list[str] = []
     tools_used: list[str] = []
 
-    # 多轮追问时压缩早期工具结果，控制上下文窗口
-    messages, compacted = _compact_context(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
     if compacted:
         thinking.append(
             f"📦 上下文压缩：已将早期对话数据提炼为摘要，保留最近 {MAX_TOOL_ROUNDS_KEPT} 轮完整结果"
         )
-        save_session(conv_id, messages, visitor_id)
+        await async_save_session(conv_id, messages, visitor_id)
 
     plan_hint = ""
     if _needs_plan(messages):
-        plan_steps, plan_hint = _create_plan(messages)
+        plan_steps, plan_hint = await _create_plan(messages)
         thinking.extend(plan_steps)
 
     for round_i in range(max_rounds):
@@ -462,19 +689,19 @@ def _run_chat_loop(
                 "role": "user",
                 "content": f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}",
             }]
-        response = _call_llm(llm_messages, TOOL_SCHEMAS)
-        new_thinking, new_tools = _execute_tools(response, messages)
+        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        new_thinking, new_tools = await _execute_tools_async(response, messages)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
 
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
-            verified = _verify_conclusion(messages, draft)
+            verified = await _verify_conclusion(messages, draft)
             if verified != draft:
                 thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
             response["choices"][0]["message"]["content"] = verified
             _append_assistant_reply(response, messages)
-            save_session(conv_id, messages, visitor_id)
+            await async_save_session(conv_id, messages, visitor_id)
             return {
                 "conversation_id": conv_id,
                 "response": verified,
@@ -484,14 +711,14 @@ def _run_chat_loop(
             }
 
     messages.append({"role": "user", "content": force_final_prompt})
-    final = _call_llm(messages)
+    final = await _call_llm_async(messages)
     draft = final["choices"][0]["message"].get("content", "")
-    verified = _verify_conclusion(messages, draft)
+    verified = await _verify_conclusion(messages, draft)
     if verified != draft:
         thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
     final["choices"][0]["message"]["content"] = verified
     _append_assistant_reply(final, messages)
-    save_session(conv_id, messages, visitor_id)
+    await async_save_session(conv_id, messages, visitor_id)
     return {
         "conversation_id": conv_id,
         "response": verified,
@@ -501,14 +728,14 @@ def _run_chat_loop(
     }
 
 
-def begin_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
+async def begin_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
     """创建新对话并立即落库（仅 system + user），供前端立刻显示在历史中。"""
     conv_id = str(uuid.uuid4())[:8]
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_message},
     ]
-    save_session(conv_id, messages, visitor_id)
+    await async_save_session(conv_id, messages, visitor_id)
     preview = user_message[:50]
     return {
         "conversation_id": conv_id,
@@ -517,46 +744,46 @@ def begin_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
     }
 
 
-def run_chat(conv_id: str, visitor_id: str = "") -> dict[str, Any]:
+async def run_chat(conv_id: str, visitor_id: str = "") -> dict[str, Any]:
     """对 pending 会话执行 Agent，生成 assistant 回复。"""
-    messages = load_session(conv_id, visitor_id)
+    messages = await async_load_session(conv_id, visitor_id)
     if messages is None:
         return {"error": "对话不存在", "conversation_id": conv_id}
     if session_status(messages) != "pending":
         return {"error": "当前对话不在等待回复状态", "conversation_id": conv_id}
     if refusal := off_topic_reply(_latest_user_message(messages)):
-        return _finish_with_refusal(conv_id, messages, visitor_id, refusal)
-    return _run_chat_loop(conv_id, messages, visitor_id, max_rounds=6)
+        return await _finish_with_refusal(conv_id, messages, visitor_id, refusal)
+    return await _run_chat_loop(conv_id, messages, visitor_id, max_rounds=6)
 
 
-def start_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
+async def start_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
     """开始新对话（一次性：创建 + 跑 Agent）。Streamlit 等单请求客户端仍可用。"""
-    begun = begin_chat(user_message, visitor_id)
+    begun = await begin_chat(user_message, visitor_id)
     if begun.get("error"):
         return begun
-    result = run_chat(begun["conversation_id"], visitor_id)
+    result = await run_chat(begun["conversation_id"], visitor_id)
     if result.get("error"):
         return result
     return result
 
 
-def continue_chat(conv_id: str, user_message: str, visitor_id: str = "") -> dict[str, Any]:
+async def continue_chat(conv_id: str, user_message: str, visitor_id: str = "") -> dict[str, Any]:
     """继续已有对话。Agent 记得之前的上下文和工具调用结果。"""
-    loaded = load_session(conv_id, visitor_id)
+    loaded = await async_load_session(conv_id, visitor_id)
     if loaded is None:
         return {"error": "对话已过期，请重新开始", "conversation_id": None}
     messages = loaded
 
     messages.append({"role": "user", "content": user_message})
-    save_session(conv_id, messages, visitor_id)
+    await async_save_session(conv_id, messages, visitor_id)
 
     if refusal := off_topic_reply(
         user_message,
         has_stock_context=_session_has_stock_context(messages),
     ):
-        return _finish_with_refusal(conv_id, messages, visitor_id, refusal)
+        return await _finish_with_refusal(conv_id, messages, visitor_id, refusal)
 
-    return _run_chat_loop(
+    return await _run_chat_loop(
         conv_id,
         messages,
         visitor_id,
@@ -565,22 +792,22 @@ def continue_chat(conv_id: str, user_message: str, visitor_id: str = "") -> dict
     )
 
 
-def list_chats(visitor_id: str = "") -> list[dict]:
+async def list_chats(visitor_id: str = "") -> list[dict]:
     """List all conversations for a visitor (from SQLite)."""
-    return list_sessions(visitor_id)
+    return await async_list_sessions(visitor_id)
 
 
-def delete_chat(conv_id: str, visitor_id: str = "") -> bool:
+async def delete_chat(conv_id: str, visitor_id: str = "") -> bool:
     """Delete a conversation (visitor-scoped)."""
-    return delete_session(conv_id, visitor_id)
+    return await async_delete_session(conv_id, visitor_id)
 
 
-def get_chat_history(conv_id: str, visitor_id: str = "") -> dict[str, Any] | None:
+async def get_chat_history(conv_id: str, visitor_id: str = "") -> dict[str, Any] | None:
     """Load conversation for UI restore after page/backend restart."""
-    raw = load_session(conv_id, visitor_id)
+    raw = await async_load_session(conv_id, visitor_id)
     if raw is None:
         return None
-    ui = ui_messages(conv_id, visitor_id)
+    ui = await async_ui_messages(conv_id, visitor_id)
     if ui is None:
         return None
     preview = ""

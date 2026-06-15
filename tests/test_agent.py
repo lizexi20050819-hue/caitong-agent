@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import patch
 
 from backend.app.services.agent import (
@@ -34,8 +35,8 @@ def test_off_topic_reply_allows_short_followup_in_context():
 
 
 def test_run_chat_refuses_off_topic_without_llm(temp_db):
-    begun = begin_chat("讲个笑话")
-    result = run_chat(begun["conversation_id"])
+    begun = asyncio.run(begin_chat("讲个笑话"))
+    result = asyncio.run(run_chat(begun["conversation_id"]))
     assert result["response"] == OFF_TOPIC_REPLY
     assert result["tools_used"] == []
     loaded = session_store.load_session(begun["conversation_id"])
@@ -44,7 +45,7 @@ def test_run_chat_refuses_off_topic_without_llm(temp_db):
 
 
 def test_begin_chat_saves_pending_session(temp_db):
-    result = begin_chat("分析茅台")
+    result = asyncio.run(begin_chat("分析茅台"))
     assert result["status"] == "pending"
     assert result["conversation_id"]
     loaded = session_store.load_session(result["conversation_id"])
@@ -62,7 +63,7 @@ def test_run_chat_rejects_when_not_pending(temp_db):
             {"role": "assistant", "content": "已回复"},
         ],
     )
-    result = run_chat("done01")
+    result = asyncio.run(run_chat("done01"))
     assert result["error"] == "当前对话不在等待回复状态"
 
 
@@ -153,7 +154,7 @@ def test_get_chat_history(temp_db):
             {"role": "assistant", "content": "第一个回答"},
         ],
     )
-    hist = get_chat_history("agent1")
+    hist = asyncio.run(get_chat_history("agent1"))
     assert hist is not None
     assert hist["conversation_id"] == "agent1"
     assert hist["preview"] == "第一个问题"
@@ -161,14 +162,14 @@ def test_get_chat_history(temp_db):
 
 
 def test_get_chat_history_missing(temp_db):
-    assert get_chat_history("nope") is None
+    assert asyncio.run(get_chat_history("nope")) is None
 
 
 def test_verify_conclusion_returns_draft_when_empty():
     """空草稿或纯空白直接返回，不浪费 LLM 调用"""
     messages = [{"role": "user", "content": "分析茅台"}]
-    assert _verify_conclusion(messages, "") == ""
-    assert _verify_conclusion(messages, "  ") == "  "
+    assert asyncio.run(_verify_conclusion(messages, "")) == ""
+    assert asyncio.run(_verify_conclusion(messages, "  ")) == "  "
 
 
 def test_verify_conclusion_fallback_on_llm_error():
@@ -177,8 +178,8 @@ def test_verify_conclusion_fallback_on_llm_error():
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "分析茅台"},
     ]
-    with patch("backend.app.services.agent._call_llm", side_effect=RuntimeError("API down")):
-        result = _verify_conclusion(messages, "草稿内容")
+    with patch("backend.app.services.agent._call_llm_async", side_effect=RuntimeError("API down")):
+        result = asyncio.run(_verify_conclusion(messages, "草稿内容"))
         assert result == "草稿内容"
 
 
@@ -191,8 +192,8 @@ def test_verify_conclusion_returns_verified_text():
     mock_response = {
         "choices": [{"message": {"content": "修正后的结论"}}],
     }
-    with patch("backend.app.services.agent._call_llm", return_value=mock_response):
-        result = _verify_conclusion(messages, "原始草稿")
+    with patch("backend.app.services.agent._call_llm_async", return_value=mock_response):
+        result = asyncio.run(_verify_conclusion(messages, "原始草稿"))
         assert result == "修正后的结论"
 
 
@@ -200,8 +201,8 @@ def test_verify_conclusion_empty_llm_response_falls_back():
     """LLM 返回空内容时降级"""
     messages = [{"role": "system", "content": "sys"}]
     mock_response = {"choices": [{"message": {"content": ""}}]}
-    with patch("backend.app.services.agent._call_llm", return_value=mock_response):
-        result = _verify_conclusion(messages, "原始草稿")
+    with patch("backend.app.services.agent._call_llm_async", return_value=mock_response):
+        result = asyncio.run(_verify_conclusion(messages, "原始草稿"))
         assert result == "原始草稿"
 
 

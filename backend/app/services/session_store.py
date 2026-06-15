@@ -1,10 +1,18 @@
-"""SQLite-backed chat session store — survives backend restarts, scoped by visitor cookie."""
+"""SQLite-backed chat session store — survives backend restarts, scoped by visitor cookie.
+
+Concurrency-safe for multi-user deployments:
+  - WAL mode (concurrent reads + writes)
+  - write lock serializes INSERT/UPDATE/DELETE
+  - async wrappers use asyncio.to_thread so DB I/O never blocks the event loop
+"""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -12,6 +20,8 @@ from typing import Any
 # project_root/backend/app/services/session_store.py -> parents[3]
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_DB = _PROJECT_ROOT / "data" / "sessions.db"
+
+_write_lock = threading.Lock()
 
 
 def _db_path() -> Path:
@@ -29,6 +39,7 @@ def _connect() -> sqlite3.Connection:
 
 def init_db() -> None:
     with _connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -55,20 +66,21 @@ def save_session(
     init_db()
     now = time.time()
     payload = json.dumps(messages, ensure_ascii=False)
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO chat_sessions
-                (conversation_id, messages_json, created_at, updated_at, visitor_id)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-                messages_json = excluded.messages_json,
-                updated_at = excluded.updated_at,
-                visitor_id = excluded.visitor_id
-            """,
-            (conversation_id, payload, now, now, visitor_id),
-        )
-        conn.commit()
+    with _write_lock:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chat_sessions
+                    (conversation_id, messages_json, created_at, updated_at, visitor_id)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    messages_json = excluded.messages_json,
+                    updated_at = excluded.updated_at,
+                    visitor_id = excluded.visitor_id
+                """,
+                (conversation_id, payload, now, now, visitor_id),
+            )
+            conn.commit()
 
 
 def load_session(
@@ -87,13 +99,14 @@ def load_session(
 
 def delete_session(conversation_id: str, visitor_id: str = "") -> bool:
     init_db()
-    with _connect() as conn:
-        cur = conn.execute(
-            "DELETE FROM chat_sessions WHERE conversation_id = ? AND visitor_id = ?",
-            (conversation_id, visitor_id),
-        )
-        conn.commit()
-        return cur.rowcount > 0
+    with _write_lock:
+        with _connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM chat_sessions WHERE conversation_id = ? AND visitor_id = ?",
+                (conversation_id, visitor_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
 
 
 def session_status(messages: list[dict[str, Any]]) -> str:
@@ -171,3 +184,38 @@ def list_sessions(visitor_id: str = "") -> list[dict[str, str]]:
             }
         )
     return result
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Async wrappers — use asyncio.to_thread so DB I/O doesn't block the loop
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+async def async_init_db() -> None:
+    await asyncio.to_thread(init_db)
+
+
+async def async_save_session(
+    conversation_id: str, messages: list[dict[str, Any]], visitor_id: str = ""
+) -> None:
+    await asyncio.to_thread(save_session, conversation_id, messages, visitor_id)
+
+
+async def async_load_session(
+    conversation_id: str, visitor_id: str = ""
+) -> list[dict[str, Any]] | None:
+    return await asyncio.to_thread(load_session, conversation_id, visitor_id)
+
+
+async def async_delete_session(conversation_id: str, visitor_id: str = "") -> bool:
+    return await asyncio.to_thread(delete_session, conversation_id, visitor_id)
+
+
+async def async_list_sessions(visitor_id: str = "") -> list[dict[str, str]]:
+    return await asyncio.to_thread(list_sessions, visitor_id)
+
+
+async def async_ui_messages(
+    conversation_id: str, visitor_id: str = ""
+) -> list[dict[str, str]] | None:
+    return await asyncio.to_thread(ui_messages, conversation_id, visitor_id)

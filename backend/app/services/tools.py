@@ -7,6 +7,8 @@ interprets results — tools just return raw facts.
 
 from __future__ import annotations
 
+import json
+import re as _re
 from typing import Any
 
 from langchain_core.tools import tool
@@ -19,6 +21,7 @@ from backend.app.services.fetchers import (
     fetch_research,
     fetch_valuation,
 )
+from backend.app.services.llm import get_async_http, load_config
 from backend.app.services.market_data import fetch_market_data
 
 # Cache for stock + fund name → code mapping (loaded once each)
@@ -543,28 +546,78 @@ INVESTOR_PROMPTS = {
 
 
 @tool
-def role_play_investor(investor_name: str, stock_data: str) -> dict[str, Any]:
+async def role_play_investor(investor_name: str, stock_data: str) -> dict[str, Any]:
     """让一位知名投资人基于真实数据做出评价。
 
     可用的投资人：巴菲特、格雷厄姆、段永平、彼得林奇、张坤、赵老哥、利弗莫尔、达里奥。
 
-    调用此工具后，会返回该投资人的评分(0-100)、看多/中性/看空判断、以及具有个人风格的评语。
+    此工具会调用 LLM 以该投资人的独立视角进行评估，每位投资人使用独立的 system prompt，
+    确保评估结果不互相干扰。
 
     Args:
         investor_name: 投资人名字（必须是上面列出的名字之一）
         stock_data: 股票的关键数据摘要（PE、ROE、负债率、行业、营收增速等）
     """
-    prompt = INVESTOR_PROMPTS.get(investor_name)
-    if prompt is None:
+    prompt_template = INVESTOR_PROMPTS.get(investor_name)
+    if prompt_template is None:
         return {"error": f"未知投资人: {investor_name}，可选: {list(INVESTOR_PROMPTS.keys())}"}
 
-    # This tool returns the prompt + data for the Agent to evaluate
-    # The Agent (LLM) will role-play the investor inline
-    return {
-        "investor": investor_name,
-        "instruction": prompt.format(data=stock_data),
-        "note": "请 Agent 以该投资人的身份，基于 instruction 中的原则和 stock_data 中的数据，给出评分、判断和评语。输出格式：{score: 数字, verdict: 看多/中性/看空, comment: 30字评语}",
+    config = load_config()
+    if config is None:
+        return {"error": "LLM API Key 未配置，无法调用投资人评审"}
+
+    system_prompt = (
+        "你是一位独立的投资评审专家。请严格按照以下投资人的原则和数据做出评判。"
+        "输出格式严格为 JSON："
+        '{"score": <0-100的整数>, "verdict": "<看多|中性|看空>", "comment": "<30字以内评语>"}'
+        "只输出 JSON，不要有其他内容。"
+    )
+    user_prompt = prompt_template.format(data=stock_data)
+
+    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": config["model"],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.5,
+        "max_tokens": 256,
     }
+
+    try:
+        resp = await get_async_http().post(
+            url,
+            headers={
+                "Authorization": f"Bearer {config['api_key']}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30,  # investor eval is a short prompt, override default
+        )
+        resp.raise_for_status()
+        content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+
+        # Parse JSON from LLM response (may have markdown code fences)
+        json_match = _re.search(r'\{[^{}]*"score"[^{}]*\}', content, _re.DOTALL)
+        if json_match:
+            parsed = json.loads(json_match.group(0))
+            return {
+                "investor": investor_name,
+                "score": int(parsed.get("score", 0)),
+                "verdict": str(parsed.get("verdict", "中性")),
+                "comment": str(parsed.get("comment", "")),
+            }
+        # Fallback: return raw content
+        return {
+            "investor": investor_name,
+            "score": None,
+            "verdict": None,
+            "comment": content[:100],
+            "note": "LLM 未返回标准 JSON，以上为原始输出",
+        }
+    except Exception as exc:
+        return {"error": f"投资人 {investor_name} 评审失败: {str(exc)}"}
 
 
 ALL_TOOLS = [
@@ -720,7 +773,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "role_play_investor",
-            "description": "让一位知名投资人基于真实数据做出评分和评价。可用：巴菲特、格雷厄姆、段永平、彼得林奇、张坤、赵老哥、利弗莫尔、达里奥。至少调用 3 次，选最相关的投资人。",
+            "description": "让一位知名投资人基于真实数据独立做出评分和评价。每次调用会发起独立的 LLM 请求，以该投资人的专属视角评估，不受主 Agent 观点影响。可用：巴菲特、格雷厄姆、段永平、彼得林奇、张坤、赵老哥、利弗莫尔、达里奥。完整分析时建议调用 2-3 位风格差异最大的投资人以获得多方独立观点。",
             "parameters": {
                 "type": "object",
                 "properties": {
