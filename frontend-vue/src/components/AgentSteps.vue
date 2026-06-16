@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 const props = defineProps({
   steps: {
@@ -11,6 +11,18 @@ const props = defineProps({
     default: () => [],
   },
 })
+
+const detailsRef = ref(null)
+
+// Auto-expand and scroll when new steps arrive (streaming mode)
+watch(
+  () => props.steps.length,
+  () => {
+    if (detailsRef.value) {
+      detailsRef.value.open = true
+    }
+  },
+)
 
 function parseStep(step) {
   if (typeof step !== 'string') {
@@ -55,7 +67,7 @@ const summaryText = computed(() => {
 </script>
 
 <template>
-  <details class="agent-steps">
+  <details ref="detailsRef" class="agent-steps">
     <summary>{{ summaryText }}</summary>
     <ol class="agent-steps-list">
       <li

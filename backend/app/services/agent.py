@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backend.app.services.llm import get_async_http, get_sync_http, load_config
+from backend.app.services.llm import async_stream_llm, get_async_http, get_sync_http, load_config
 from backend.app.services.session_store import (
     async_delete_session,
     async_list_sessions,
@@ -54,21 +54,25 @@ _SYSTEM_DEFAULT = """你是 A 股投研 Agent。目标：理解用户意图，�
 
 ## 确定标的
 
-用户可能说名称（如「茅台」「沪深300ETF」）或代码。你必须：
-1. 先调用 `resolve_stock_code` 查找代码
-2. 看 `security_type`：`stock` 用个股工具；`fund` 用 ETF/基金工具
-3. 禁止自己猜代码
+用户可能说名称（如「茅台」「沪深300ETF」）或代码。你必须按场景处理：
+
+- **首次分析新标的**：先调用 `resolve_stock_code` 查找代码
+- **追问同一标的**（上下文已有的 tool 结果对该标的已有代码和数据）：**禁止重复调用 resolve_stock_code**，直接复用已有代码和数据
+- **切换新标的**（用户提到新的股票名称或代码）：重新调用 `resolve_stock_code`
+- 无论如何，禁止自己凭空编造代码
+
+判断标准：翻看历史 tool 结果，如果已有该标的的 resolve 结果和数据，就是「追问同一标的」；如果用户提到的名称/代码与历史不同，才是「切换标的」。
 
 ## 工具选用原则（示例，非固定流程）
 
 | 用户意图 | 优先工具（按需，不必全调） |
 |---------|---------------------------|
-| 估值贵不贵 | resolve → 估值/行情相关 |
-| 北向/资金 | resolve → 资金类 |
-| 财务质量 | resolve → 财务相关 |
+| 估值贵不贵 | resolve → 估值/行情相关（追问时跳过 resolve） |
+| 北向/资金 | resolve → 资金类（追问时跳过 resolve） |
+| 财务质量 | resolve → 财务相关（追问时跳过 resolve） |
 | 完整分析某股 | resolve → 2-4 个关键维度 + 可选投资人 |
 | ETF 值得买吗 | resolve → etf_info/holdings/performance + 按需穿透 |
-| 追问上一题 | **优先用已有 tool 结果**，缺什么再补调 |
+| 追问同一标的 | **禁止调用工具**，直接用历史 tool 结果回答；除非用户明确要之前没拉过的数据 |
 
 调工具前用一两句话说明**为什么调这个工具**（会展示在用户界面的推理步骤中）。
 
@@ -100,10 +104,18 @@ _SYSTEM_DEFAULT = """你是 A 股投研 Agent。目标：理解用户意图，�
 """
 
 _PLAN_DEFAULT = """请仅针对用户最新问题，输出简洁分析计划（3-5 条，每条一行）：
+
+**第一步：检查上下文已有数据**。翻看历史 tool 结果，列出已有该标的的哪些数据（如 PE/PB/ROE/北向/财务等）。如果该标的的数据已经齐全，直接写「数据已充足，无需新工具调用」。
+
+然后：
 1. 用户意图是什么
-2. 最小必要工具（禁止无脑全量拉取；按问题选 1-3 个关键维度即可）
-3. 是否需要 role_play_investor（仅完整首诊或用户明确问投资人/多方观点时）
-4. 预期输出要点
+2. 已有数据 vs 缺失数据（如已有则标注"复用"）
+3. 最小必要工具（仅列出确实缺少、必须新调的工具；已有数据的维度写"无需"）
+4. 是否需要 role_play_investor（仅完整首诊或用户明确问投资人/多方观点时）
+5. 预期输出要点
+
+重要：追问同一标的时，如果历史 tool 结果已覆盖用户问题的数据维度，必须标注"数据已充足"并跳过所有工具。
+
 不要调用工具，不要写最终结论。"""
 
 _VERIFY_DEFAULT = """你是审查员。请审视上面的分析草稿，逐项检查后输出修正版最终结论：
@@ -192,11 +204,18 @@ def _latest_user_message(messages: list[dict[str, Any]]) -> str:
 
 
 def _needs_plan(messages: list[dict[str, Any]]) -> bool:
-    """Short follow-ups with prior tool context skip the extra planning LLM call."""
+    """Short follow-ups with prior tool context skip the extra planning LLM call.
+
+    Plan is mainly useful for first-time analysis or complex multi-stock
+    comparisons.  For same-stock follow-ups it often causes unnecessary
+    tool re-fetches and adds latency.
+    """
     user_msg = _latest_user_message(messages)
     if not user_msg:
         return False
-    if _session_has_stock_context(messages) and len(user_msg) <= 24:
+    # Session has tool data → likely a follow-up; skip plan unless it's a
+    # long / complex request that genuinely benefits from planning.
+    if _session_has_stock_context(messages) and len(user_msg) <= 80:
         return False
     return True
 
@@ -708,10 +727,10 @@ async def analyze(user_message: str) -> dict[str, Any]:
     for round_i in range(6):
         llm_messages = messages
         if plan_hint and round_i == 0:
-            llm_messages = messages + [{
-                "role": "user",
-                "content": f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}",
-            }]
+            hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
+            if _session_has_stock_context(messages):
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+            llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
         new_thinking, new_tools = await _execute_tools_async(response, messages)
         thinking.extend(new_thinking)
@@ -762,10 +781,10 @@ async def _run_chat_loop(
     for round_i in range(max_rounds):
         llm_messages = messages
         if plan_hint and round_i == 0:
-            llm_messages = messages + [{
-                "role": "user",
-                "content": f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}",
-            }]
+            hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
+            if _session_has_stock_context(messages):
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+            llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
         new_thinking, new_tools = await _execute_tools_async(response, messages)
         thinking.extend(new_thinking)
@@ -900,3 +919,194 @@ async def get_chat_history(conv_id: str, visitor_id: str = "") -> dict[str, Any]
         "status": session_status(raw),
         "messages": ui,
     }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  Streaming Agent — SSE event generators for real-time UI
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _sse_event(event: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Build a structured SSE event dict (caller serialises to SSE text)."""
+    return {"event": event, "data": data}
+
+
+async def _run_chat_loop_stream(
+    conv_id: str,
+    messages: list[dict[str, Any]],
+    visitor_id: str = "",
+    *,
+    max_rounds: int = 6,
+    force_final_prompt: str = "请基于以上数据给出最终分析结论。",
+):
+    """Async generator: run the agent loop, yielding SSE event dicts.
+
+    Same logic as ``_run_chat_loop`` but:
+    * yields ``plan`` / ``reasoning`` / ``tool_result`` / ``delta`` / ``done`` events
+    * streams the **final** LLM conclusion token-by-token
+    * skips Verify + Format enforcement (latency vs quality trade-off)
+    """
+    thinking: list[str] = []
+    tools_used: list[str] = []
+
+    # ── Compaction ──
+    messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    if compacted:
+        msg = (
+            f"📦 上下文压缩：已将早期对话数据提炼为摘要，"
+            f"保留最近 {MAX_TOOL_ROUNDS_KEPT} 轮完整结果"
+        )
+        thinking.append(msg)
+        yield _sse_event("compacted", {"message": msg})
+        await async_save_session(conv_id, messages, visitor_id)
+
+    # ── Plan ──
+    plan_hint = ""
+    if _needs_plan(messages):
+        plan_steps, plan_hint = await _create_plan(messages)
+        thinking.extend(plan_steps)
+        for step in plan_steps:
+            yield _sse_event("plan", {"step": step})
+
+    # ── Tool execution loop (non-streaming LLM for reliable tool_call JSON) ──
+    for round_i in range(max_rounds):
+        llm_messages = messages
+        if plan_hint and round_i == 0:
+            hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
+            if _session_has_stock_context(messages):
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+            llm_messages = messages + [{"role": "user", "content": hint}]
+
+        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        new_thinking, new_tools = await _execute_tools_async(response, messages)
+        thinking.extend(new_thinking)
+        tools_used.extend(new_tools)
+
+        # Emit reasoning / tool events
+        for step in new_thinking:
+            if step.startswith("💭 推理\n"):
+                yield _sse_event("reasoning", {"text": step[5:]})
+            elif step.startswith("🔧 "):
+                newline = step.index("\n") if "\n" in step else len(step)
+                tool_name = step[3:newline]
+                yield _sse_event("tool_result", {
+                    "name": tool_name,
+                    "preview": step[newline + 1:][:300] if newline < len(step) else "",
+                })
+
+        # ── Final round: no more tool calls → stream the conclusion ──
+        if not response["choices"][0]["message"].get("tool_calls"):
+            full_response = ""
+            try:
+                async for chunk in async_stream_llm(messages, tools=None):
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    token = delta.get("content", "")
+                    if token:
+                        full_response += token
+                        yield _sse_event("delta", {"text": token})
+            except Exception:
+                logger.exception("Streaming final response failed, using non-streaming fallback")
+                fallback = response["choices"][0]["message"].get("content", "") or ""
+                if fallback and not full_response:
+                    full_response = fallback
+                    # Simulate streaming by chunking
+                    chunk_size = 20
+                    for i in range(0, len(full_response), chunk_size):
+                        yield _sse_event("delta", {"text": full_response[i:i + chunk_size]})
+
+            # Persist
+            messages.append({"role": "assistant", "content": full_response})
+            await async_save_session(conv_id, messages, visitor_id)
+
+            yield _sse_event("done", {
+                "conversation_id": conv_id,
+                "response": full_response,
+                "thinking": thinking,
+                "tools_used": tools_used,
+                "status": "ready",
+            })
+            return
+
+    # ── Max rounds exhausted → force final answer via streaming ──
+    messages.append({"role": "user", "content": force_final_prompt})
+    full_response = ""
+    try:
+        async for chunk in async_stream_llm(messages, tools=None):
+            delta = chunk.get("choices", [{}])[0].get("delta", {})
+            token = delta.get("content", "")
+            if token:
+                full_response += token
+                yield _sse_event("delta", {"text": token})
+    except Exception:
+        logger.exception("Streaming forced-final failed")
+        if not full_response:
+            full_response = "分析超时，请简化问题后重试。"
+
+    messages.append({"role": "assistant", "content": full_response})
+    await async_save_session(conv_id, messages, visitor_id)
+
+    yield _sse_event("done", {
+        "conversation_id": conv_id,
+        "response": full_response,
+        "thinking": thinking,
+        "tools_used": tools_used,
+        "status": "ready",
+    })
+
+
+async def run_chat_stream(conv_id: str, visitor_id: str = ""):
+    """Streaming version of ``run_chat`` — yields SSE events for a pending conversation."""
+    messages = await async_load_session(conv_id, visitor_id)
+    if messages is None:
+        yield _sse_event("error", {"message": "对话不存在", "conversation_id": conv_id})
+        return
+    if session_status(messages) != "pending":
+        yield _sse_event("error", {"message": "当前对话不在等待回复状态", "conversation_id": conv_id})
+        return
+    if refusal := off_topic_reply(_latest_user_message(messages)):
+        result = await _finish_with_refusal(conv_id, messages, visitor_id, refusal)
+        yield _sse_event("delta", {"text": result["response"]})
+        yield _sse_event("done", {
+            "conversation_id": conv_id,
+            "response": result["response"],
+            "thinking": [],
+            "tools_used": [],
+            "status": "ready",
+        })
+        return
+    async for event in _run_chat_loop_stream(conv_id, messages, visitor_id, max_rounds=6):
+        yield event
+
+
+async def continue_chat_stream(conv_id: str, user_message: str, visitor_id: str = ""):
+    """Streaming version of ``continue_chat`` — yields SSE events."""
+    loaded = await async_load_session(conv_id, visitor_id)
+    if loaded is None:
+        yield _sse_event("error", {"message": "对话已过期，请重新开始", "conversation_id": None})
+        return
+    messages = loaded
+
+    messages.append({"role": "user", "content": user_message})
+    await async_save_session(conv_id, messages, visitor_id)
+
+    if refusal := off_topic_reply(
+        user_message,
+        has_stock_context=_session_has_stock_context(messages),
+    ):
+        result = await _finish_with_refusal(conv_id, messages, visitor_id, refusal)
+        yield _sse_event("delta", {"text": result["response"]})
+        yield _sse_event("done", {
+            "conversation_id": conv_id,
+            "response": result["response"],
+            "thinking": [],
+            "tools_used": [],
+            "status": "ready",
+        })
+        return
+
+    async for event in _run_chat_loop_stream(
+        conv_id, messages, visitor_id,
+        max_rounds=4,
+        force_final_prompt="请基于上下文给出回答。",
+    ):
+        yield event

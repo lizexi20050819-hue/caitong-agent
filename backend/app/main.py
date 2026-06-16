@@ -6,10 +6,12 @@
 """
 
 import os
+import json
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from typing import Annotated
 
 from fastapi import Depends
@@ -27,10 +29,12 @@ from backend.app.services.agent import (
     analyze,
     begin_chat,
     continue_chat,
+    continue_chat_stream,
     delete_chat,
     get_chat_history,
     list_chats,
     run_chat,
+    run_chat_stream,
     start_chat,
 )
 
@@ -202,6 +206,60 @@ async def chat_get(
         preview=data.get("preview", ""),
         status=data.get("status", "ready"),
         messages=[ChatMessage(**m) for m in data["messages"]],
+    )
+
+
+@app.post("/api/chat/{conv_id}/stream")
+async def chat_stream(
+    conv_id: str,
+    visitor_id: Annotated[str, Depends(get_visitor_id)],
+):
+    """对 pending 会话执行 Agent，通过 SSE 流式返回进度和最终结论。"""
+    async def event_generator():
+        try:
+            async for event in run_chat_stream(conv_id, visitor_id):
+                evt = event.get("event", "message")
+                data = event.get("data", {})
+                yield f"event: {evt}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            yield f"event: error\ndata: {json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # disable nginx buffering
+        },
+    )
+
+
+@app.post("/api/chat/stream/continue")
+async def chat_stream_continue(
+    request: ChatRequest,
+    visitor_id: Annotated[str, Depends(get_visitor_id)],
+):
+    """继续对话（流式）— 传入 conversation_id 和追问内容，SSE 实时返回。"""
+    async def event_generator():
+        try:
+            async for event in continue_chat_stream(
+                request.conversation_id, request.message, visitor_id
+            ):
+                evt = event.get("event", "message")
+                data = event.get("data", {})
+                yield f"event: {evt}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            yield f"event: error\ndata: {json.dumps({'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
