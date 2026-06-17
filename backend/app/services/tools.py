@@ -22,17 +22,20 @@ from backend.app.services.fetchers import (
     fetch_valuation,
 )
 from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
+from backend.app.services.fetchers.utils import em_stock_name
 from backend.app.services.llm import get_async_http, load_config
 from backend.app.services.market_data import fetch_market_data
 
 # Cache for stock + fund name → code mapping (loaded once each)
-_stock_map: dict[str, str] | None = None
-_fund_map: dict[str, list[dict]] | None = None  # name → [{code, name, type}]
+_stock_map: dict[str, str] | None = None           # name → code
+_stock_map_rev: dict[str, str] | None = None       # code → name (O(1) reverse lookup)
+_fund_map: dict[str, list[dict]] | None = None     # name → [{code, name, type}]
+_fund_map_rev: dict[str, dict] | None = None       # code → {code, name, type}
 
 
 def _load_stock_map() -> dict[str, str]:
     """Load 5000+ A-share stock name→code from eastmoney (cached)."""
-    global _stock_map
+    global _stock_map, _stock_map_rev
     if _stock_map is not None:
         return _stock_map
     try:
@@ -40,12 +43,14 @@ def _load_stock_map() -> dict[str, str]:
         _stock_map = em_stock_map()
     except Exception:
         _stock_map = {}
+    # Build O(1) reverse index: code → name
+    _stock_map_rev = {v: k for k, v in _stock_map.items()}
     return _stock_map
 
 
 def _load_fund_map() -> dict[str, list[dict]]:
     """Load fund name→[{code, name, type}] from eastmoney (cached)."""
-    global _fund_map
+    global _fund_map, _fund_map_rev
     if _fund_map is not None:
         return _fund_map
     try:
@@ -53,20 +58,19 @@ def _load_fund_map() -> dict[str, list[dict]]:
         _fund_map = em_fund_map()
     except Exception:
         _fund_map = {}
+    # Build O(1) reverse index: code → fund info
+    _fund_map_rev = {}
+    for entries in _fund_map.values():
+        for entry in entries:
+            _fund_map_rev[entry["code"]] = entry
     return _fund_map
 
 
 def _search_map(name: str, mapping: dict, kind: str) -> list[dict]:
-    """Search a name→value(s) mapping, returning matches."""
+    """Search a name→value(s) mapping by substring match only."""
     matches = []
     for entry_name, value in mapping.items():
         if name in entry_name:
-            if isinstance(value, list):
-                for v in value:
-                    matches.append({**v, "security_type": kind})
-            else:
-                matches.append({"code": value, "name": entry_name, "security_type": kind})
-        elif len(name) >= 2 and all(ch in entry_name for ch in name):
             if isinstance(value, list):
                 for v in value:
                     matches.append({**v, "security_type": kind})
@@ -153,50 +157,41 @@ def resolve_stock_code(name: str) -> dict[str, Any]:
 
 
 def _lookup_by_code(code: str) -> dict[str, Any]:
-    """Check whether a 6-digit code is a stock or fund."""
-    stock_map = _load_stock_map()
-    fund_map = _load_fund_map()
+    """Check whether a 6-digit code is a stock or fund. O(1) via reverse index."""
+    _load_stock_map()   # ensure cache + reverse index built
+    _load_fund_map()
 
-    # Check stocks (O(1) lookup by building reverse map)
-    for name, scode in (stock_map or {}).items():
-        if scode == code:
-            return {
-                "matched": {"code": code, "name": name, "security_type": "stock"},
-                "note": "该代码为个股",
-            }
+    # O(1) reverse lookup
+    if _stock_map_rev and code in _stock_map_rev:
+        return {
+            "matched": {"code": code, "name": _stock_map_rev[code], "security_type": "stock"},
+            "note": "该代码为个股",
+        }
 
-    # Check funds
-    for name, entries in (fund_map or {}).items():
-        for entry in entries:
-            if entry["code"] == code:
-                return {
-                    "matched": {"code": code, "name": entry["name"],
-                                "type": entry["type"], "security_type": "fund"},
-                    "note": f"该代码为{entry['type']}",
-                }
+    if _fund_map_rev and code in _fund_map_rev:
+        entry = _fund_map_rev[code]
+        return {
+            "matched": {"code": code, "name": entry["name"],
+                        "type": entry.get("type"), "security_type": "fund"},
+            "note": f"该代码为{entry.get('type', '基金')}",
+        }
 
-    # Not in local cache — try live API as fallback
+    # Not in local cache — try live API via Tencent (handles both stocks and ETFs)
     try:
-        from backend.app.services.fetchers.utils import em_stock_name, eastmoney_secid, _em_get, EM_PUSH2, EM_UT
-
-        # Try as stock first
-        name = em_stock_name(code)
+        name = em_stock_name(code)  # push2 → Tencent fallback, works for ETFs too
         if name and name != code:
+            # Determine type by code prefix
+            is_fund = code[:2] in ("51", "56", "58") or code[:3] == "159"
+            sec_type = "fund" if is_fund else "stock"
+            # Cache the result
+            if sec_type == "stock":
+                if _stock_map_rev is not None:
+                    _stock_map_rev[code] = name
+                if _stock_map is not None:
+                    _stock_map[name] = code
             return {
-                "matched": {"code": code, "name": name, "security_type": "stock"},
-                "note": "通过实时 API 确认为个股（本地缓存未覆盖）",
-            }
-
-        # Try as fund via ETF info API
-        secid = eastmoney_secid(code)
-        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
-            "secid": secid, "fields": "f57,f58", "ut": EM_UT,
-        })
-        fund_name = ((resp or {}).get("data") or {}).get("f58")
-        if fund_name and fund_name != code:
-            return {
-                "matched": {"code": code, "name": fund_name, "security_type": "fund"},
-                "note": "通过实时 API 确认为基金（本地缓存未覆盖）",
+                "matched": {"code": code, "name": name, "security_type": sec_type},
+                "note": f"通过实时 API 确认为{'基金' if is_fund else '个股'}",
             }
     except Exception:
         pass

@@ -317,15 +317,39 @@ def _em_parse_num(raw, divisor: float = 1.0) -> float | None:
 
 
 def em_stock_name(code: str) -> str | None:
-    """Quick stock name lookup from eastmoney push2."""
+    """Quick stock name lookup: eastmoney push2 → Tencent fallback."""
+    # Try eastmoney push2 first
     try:
         secid = eastmoney_secid(code)
         resp = _em_get(f"{EM_PUSH2}/stock/get", params={
             "secid": secid, "fields": "f58", "ut": EM_UT,
         })
-        return ((resp or {}).get("data") or {}).get("f58")
+        name = ((resp or {}).get("data") or {}).get("f58")
+        if name and name != code:
+            return name
     except Exception:
-        return None
+        pass
+
+    # Fallback to Tencent
+    prefix = _tx_market_prefix(code)
+    try:
+        resp = requests.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+            params={"code": f"{prefix}{code}"},
+            headers=_TX_HEADERS,
+            timeout=10,
+            proxies={"http": None, "https": None},
+        )
+        data = resp.json()
+        fields = (data.get("data", {}).get(f"{prefix}{code}", {}) or {}).get("qt", {}).get(f"{prefix}{code}", [])
+        if fields and len(fields) > 1:
+            name = str(fields[1])
+            if name and name != code:
+                return name
+    except Exception:
+        pass
+
+    return None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -390,8 +414,29 @@ def em_stock_map() -> dict[str, str]:
         _stock_list_cache = {}
         return _stock_list_cache
 
+    # If eastmoney push2 returned too few entries, try local file cache
+    if len(result) < 1000:
+        local = _local_stock_map()
+        if local:
+            # Merge: local as base, API results take precedence
+            result = {**local, **result}
+
     _stock_list_cache = result
     return result
+
+
+def _local_stock_map() -> dict[str, str]:
+    """Load stock name→code from local cache file (generated offline)."""
+    import json as _json
+    import os as _os
+    try:
+        path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))), "data", "stock_list.json")
+        if _os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return _json.load(f)
+    except Exception:
+        pass
+    return {}
 
 
 def em_fund_map() -> dict[str, list[dict]]:
@@ -443,7 +488,28 @@ def em_fund_map() -> dict[str, list[dict]]:
     for item in items:
         name = item["name"]
         fund_map.setdefault(name, []).append(item)
+
+    # Fallback to local file if push2 returned too few results
+    if len(fund_map) < 100:
+        local = _local_fund_map()
+        if local:
+            fund_map = {**local, **fund_map}
+
     return fund_map
+
+
+def _local_fund_map() -> dict[str, list[dict]]:
+    """Load fund name→[{code, name, type}] from local cache file."""
+    import json as _json
+    import os as _os
+    try:
+        path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))), "data", "fund_list.json")
+        if _os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return _json.load(f)
+    except Exception:
+        pass
+    return {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
