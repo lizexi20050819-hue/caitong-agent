@@ -1,4 +1,4 @@
-"""10-dimension A-share data fetchers (akshare + baostock)."""
+"""10-dimension A-share data fetchers (eastmoney direct HTTP APIs)."""
 
 from backend.app.services.fetchers.fetch_financials import fetch_financials
 from backend.app.services.fetchers.fetch_industry import fetch_industry

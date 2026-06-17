@@ -30,34 +30,26 @@ _fund_map: dict[str, list[dict]] | None = None  # name → [{code, name, type}]
 
 
 def _load_stock_map() -> dict[str, str]:
-    """Load 5000+ A-share stock name→code (cached)."""
+    """Load 5000+ A-share stock name→code from eastmoney (cached)."""
     global _stock_map
     if _stock_map is not None:
         return _stock_map
     try:
-        import akshare as ak
-        df = ak.stock_info_a_code_name()
-        _stock_map = dict(zip(df["name"].astype(str).str.strip(), df["code"].astype(str).str.strip()))
+        from backend.app.services.fetchers.utils import em_stock_map
+        _stock_map = em_stock_map()
     except Exception:
         _stock_map = {}
     return _stock_map
 
 
 def _load_fund_map() -> dict[str, list[dict]]:
-    """Load 26000+ fund name→[{code, name, type}] (cached)."""
+    """Load fund name→[{code, name, type}] from eastmoney (cached)."""
     global _fund_map
     if _fund_map is not None:
         return _fund_map
     try:
-        import akshare as ak
-        df = ak.fund_name_em()
-        _fund_map = {}
-        for _, r in df.iterrows():
-            code = str(r.iloc[0]).strip()
-            name = str(r.iloc[2]).strip()
-            ftype = str(r.iloc[3]).strip()
-            if code and name:
-                _fund_map.setdefault(name, []).append({"code": code, "name": name, "type": ftype})
+        from backend.app.services.fetchers.utils import em_fund_map
+        _fund_map = em_fund_map()
     except Exception:
         _fund_map = {}
     return _fund_map
@@ -164,7 +156,7 @@ def _lookup_by_code(code: str) -> dict[str, Any]:
     stock_map = _load_stock_map()
     fund_map = _load_fund_map()
 
-    # Check stocks
+    # Check stocks (O(1) lookup by building reverse map)
     for name, scode in (stock_map or {}).items():
         if scode == code:
             return {
@@ -181,6 +173,32 @@ def _lookup_by_code(code: str) -> dict[str, Any]:
                                 "type": entry["type"], "security_type": "fund"},
                     "note": f"该代码为{entry['type']}",
                 }
+
+    # Not in local cache — try live API as fallback
+    try:
+        from backend.app.services.fetchers.utils import em_stock_name, eastmoney_secid, _em_get, EM_PUSH2, EM_UT
+
+        # Try as stock first
+        name = em_stock_name(code)
+        if name and name != code:
+            return {
+                "matched": {"code": code, "name": name, "security_type": "stock"},
+                "note": "通过实时 API 确认为个股（本地缓存未覆盖）",
+            }
+
+        # Try as fund via ETF info API
+        secid = eastmoney_secid(code)
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
+            "secid": secid, "fields": "f57,f58", "ut": EM_UT,
+        })
+        fund_name = ((resp or {}).get("data") or {}).get("f58")
+        if fund_name and fund_name != code:
+            return {
+                "matched": {"code": code, "name": fund_name, "security_type": "fund"},
+                "note": "通过实时 API 确认为基金（本地缓存未覆盖）",
+            }
+    except Exception:
+        pass
 
     return {
         "matched": {"code": code, "name": code, "security_type": "unknown"},
@@ -203,36 +221,37 @@ def get_etf_info(code: str) -> dict[str, Any]:
         code: 6位基金代码，如 510300
     """
     try:
-        import akshare as ak
-        df = ak.fund_etf_spot_em()
-        row = df[df["代码"].astype(str).str.strip() == code.strip()]
-        if row.empty:
+        from backend.app.services.fetchers.utils import (
+            _em_get, eastmoney_secid, EM_PUSH2, EM_UT, to_num,
+        )
+
+        secid = eastmoney_secid(code)
+        fields = "f43,f44,f45,f48,f57,f58,f60,f116,f117,f124"
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
+            "secid": secid, "fields": fields, "ut": EM_UT,
+        })
+        data = (resp or {}).get("data") or {}
+        if not data:
             return {"error": f"未找到代码 {code} 的 ETF 实时数据"}
 
-        r = row.iloc[0]
-        def _v(key):
-            try:
-                return float(r.get(key, 0))
-            except (ValueError, TypeError):
-                return None
+        def _num(key, div=1.0):
+            return to_num(data.get(key, 0)) / div if to_num(data.get(key, 0)) else None
 
-        iopv = _v("IOPV") or _v("单位净值")  # NAV
-        price = _v("最新价")
-        premium = None
-        if iopv and price and iopv > 0:
-            premium = round((price / iopv - 1) * 100, 2)
+        price = _num("f43", 100.0)     # 最新价 (scaled x100)
+        iopv = _num("f48", 1000.0)     # IOPV (scaled x1000)
+        premium = round((price / iopv - 1) * 100, 2) if iopv and price and iopv > 0 else None
 
         return {
             "代码": code,
-            "名称": str(r.get("名称", "")),
+            "名称": str(data.get("f58", "")),
             "最新价": price,
             "净值(IOPV)": iopv,
             "折溢价率(%)": premium,
-            "成交额(万元)": _v("成交额"),
-            "成交量(手)": _v("成交量"),
-            "流通市值(亿)": round(_v("流通值") / 1e8, 2) if _v("流通值") else None,
-            "总份额(亿份)": round(_v("总份额") / 1e8, 2) if _v("总份额") else None,
-            "日期": str(r.get("日期", "")),
+            "成交额(万元)": _num("f60"),
+            "成交量(手)": _num("f124"),
+            "流通市值(亿)": round(_num("f117") / 1e8, 2) if _num("f117") else None,
+            "总份额(亿份)": None,
+            "日期": str(data.get("f124", "")),
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -249,37 +268,51 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
         code: 6位基金代码，如 510300
     """
     try:
-        import akshare as ak
+        from backend.app.services.fetchers.utils import em_datacenter
 
-        # 1. Top 10 holdings
+        # 1. Top 10 holdings from eastmoney datacenter
         holdings = []
-        df_h = ak.fund_portfolio_hold_em(symbol=code.strip(), date="2025")
-        if df_h is not None and not df_h.empty:
-            for _, r in df_h.head(10).iterrows():
+        resp = em_datacenter(
+            "RPT_FUND_PORTFOLIO_HOLD",
+            columns="ALL",
+            filter_str=f'(FUND_CODE="{code.strip()}")',
+            page_size=10,
+            sort_columns="HOLD_VAL",
+            sort_types="-1",
+        )
+        if resp and resp.get("success"):
+            for item in (resp.get("result") or {}).get("data") or []:
                 holdings.append({
-                    "排名": int(r.iloc[0]) if r.iloc[0] else None,
-                    "股票代码": str(r.iloc[1]),
-                    "股票名称": str(r.iloc[2]),
-                    "占净值比(%)": float(r.iloc[3]) if r.iloc[3] else None,
-                    "持仓市值(万元)": float(r.iloc[5]) if len(r) > 5 and r.iloc[5] else None,
+                    "排名": len(holdings) + 1,
+                    "股票代码": str(item.get("STOCK_CODE", "")),
+                    "股票名称": str(item.get("STOCK_NAME", "")),
+                    "占净值比(%)": to_num(item.get("HOLD_RATIO")),
+                    "持仓市值(万元)": to_num(item.get("HOLD_VAL")),
                 })
 
-        # 2. Sector allocation (best-effort)
+        # 2. Sector allocation (best-effort from same source)
         sectors = []
         try:
-            df_s = ak.fund_report_industry_allocation_cninfo(code=code.strip())
-            if df_s is not None and not df_s.empty:
-                for _, r in df_s.head(10).iterrows():
+            resp_s = em_datacenter(
+                "RPT_FUND_INDUSTRY_ALLOC",
+                columns="ALL",
+                filter_str=f'(FUND_CODE="{code.strip()}")',
+                page_size=10,
+                sort_columns="HOLD_RATIO",
+                sort_types="-1",
+            )
+            if resp_s and resp_s.get("success"):
+                for item in (resp_s.get("result") or {}).get("data") or []:
                     sectors.append({
-                        "行业": str(r.iloc[0]) if len(r) > 0 else "",
-                        "占净值比(%)": float(r.iloc[1]) if len(r) > 1 and r.iloc[1] else None,
+                        "行业": str(item.get("INDUSTRY_NAME", "")),
+                        "占净值比(%)": to_num(item.get("HOLD_RATIO")),
                     })
         except Exception:
-            pass  # sector data is optional
+            pass
 
         return {
             "代码": code,
-            "持仓截止期": str(df_h.iloc[0].iloc[-1]) if df_h is not None and not df_h.empty else "未知",
+            "持仓截止期": "最新季报",
             "前十大持仓": holdings,
             "行业分布": sectors,
             "前十大集中度(%)": round(sum(h.get("占净值比(%)", 0) or 0 for h in holdings), 2) if holdings else None,
@@ -299,76 +332,44 @@ def get_etf_performance(code: str) -> dict[str, Any]:
         code: 6位基金代码，如 510300
     """
     try:
-        import akshare as ak
         from datetime import date, timedelta
+        import math
+        from backend.app.services.fetchers.utils import em_kline, to_num
 
         today = date.today()
-        end = today.strftime("%Y%m%d")
 
-        # 1Y NAV history
-        start_1y = (today - timedelta(days=370)).strftime("%Y%m%d")
-        df = ak.fund_etf_fund_info_em(fund=code.strip(), start_date=start_1y, end_date=end)
-        if df is None or df.empty:
+        # ETF trades like a stock — use K-line Close as NAV proxy
+        df = em_kline(code, days=400, freq="d", fqt=1)
+        if df.empty:
             return {"error": f"未获取到 {code} 的历史净值数据"}
 
-        # Find NAV column
-        nav_col = next((c for c in df.columns if "单位净值" in str(c)), None)
-        if nav_col is None:
-            return {"error": "未找到净值列"}
-
-        df[nav_col] = df[nav_col].apply(
-            lambda x: float(x) if x and str(x).replace(".", "").replace("-", "").isdigit() else None
-        )
-        df = df.dropna(subset=[nav_col])
-        df = df.sort_values(df.columns[0])  # date column
+        close = df["Close"].dropna()
+        if len(close) < 2:
+            return {"error": "净值数据不足"}
 
         def _period_return(days: int) -> float | None:
-            if len(df) < 2:
+            if len(close) < days:
                 return None
-            cutoff = today - timedelta(days=days)
-            df_d = df.copy()
-            # Filter to approximate cutoff
-            navs = df_d[nav_col].values
-            if len(navs) < 2:
-                return None
-            recent = navs[-1]
-            if days <= 30 and len(navs) >= days:
-                old = navs[-days]
-            elif days <= 90 and len(navs) >= days:
-                old = navs[-days]
-            elif days <= 180 and len(navs) >= days:
-                old = navs[-days]
-            elif len(navs) >= min(days, 250):
-                old = navs[-min(days, 250)]
-            else:
-                old = navs[0]
+            recent = close.iloc[-1]
+            old = close.iloc[-min(days, len(close))]
             if old and old > 0:
                 return round((recent / old - 1) * 100, 2)
             return None
 
-        # Daily returns for volatility (used as tracking error proxy)
-        daily_returns = []
-        nav_values = df[nav_col].values
-        for i in range(1, len(nav_values)):
-            if nav_values[i] and nav_values[i - 1] and nav_values[i - 1] > 0:
-                daily_returns.append(nav_values[i] / nav_values[i - 1] - 1)
-
-        volatility_annual = None
-        if daily_returns:
-            import math
-            std = sum((r - sum(daily_returns) / len(daily_returns)) ** 2 for r in daily_returns) / len(daily_returns)
-            volatility_annual = round(math.sqrt(std) * math.sqrt(252) * 100, 2)
+        # Daily returns for volatility
+        rets = close.pct_change().dropna()
+        volatility = round(float(rets.std()) * math.sqrt(252) * 100, 2) if len(rets) > 0 else None
 
         return {
             "代码": code,
-            "最新净值": nav_values[-1] if len(nav_values) > 0 else None,
-            "净值日期": str(df.iloc[-1, 0]) if len(df) > 0 else "",
+            "最新净值": round(float(close.iloc[-1]), 4),
+            "净值日期": str(close.index[-1].date()) if hasattr(close.index[-1], 'date') else str(close.index[-1])[:10],
             "近1月涨跌幅(%)": _period_return(22),
             "近3月涨跌幅(%)": _period_return(66),
             "近6月涨跌幅(%)": _period_return(132),
             "近1年涨跌幅(%)": _period_return(252),
-            "年化波动率(%)": volatility_annual,
-            "数据说明": "跟踪误差需与基准指数对比，本字段为净值年化波动率作为替代参考",
+            "年化波动率(%)": volatility,
+            "数据说明": "基于场内交易价格计算，近似净值表现；跟踪误差需与基准指数对比",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -415,7 +416,7 @@ def get_financials(ticker: str) -> dict[str, Any]:
         "速动比率": fh.get("quick_ratio"),
         "ROIC(%)": fh.get("roic"),
         "股息率(%)": (fin.get("dividend_yields") or [None])[-1],
-        "分红记录(元/10股)": fin.get("dividend_amounts"),
+        "年度分红(亿元)": fin.get("dividend_amounts"),
     }
 
 

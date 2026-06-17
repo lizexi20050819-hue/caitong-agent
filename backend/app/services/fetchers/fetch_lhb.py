@@ -7,7 +7,9 @@ from collections import defaultdict
 from datetime import date, timedelta
 from typing import Any
 
-from backend.app.services.fetchers.utils import normalize_code, safe_fetch, to_num, try_ak
+from backend.app.services.fetchers.utils import (
+    _em_get, EM_DATACENTER, normalize_code, safe_fetch, to_num,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,38 +23,47 @@ def fetch_lhb(ticker: str) -> dict[str, Any]:
 
 def _fetch(code: str) -> dict:
     out: dict[str, Any] = {"appearances": [], "inst_vs_youzi": {}}
-    import akshare as ak
 
     today = date.today()
-    start = (today - timedelta(days=30)).strftime("%Y%m%d")
-    end = today.strftime("%Y%m%d")
+    start = (today - timedelta(days=30)).strftime("%Y-%m-%d")
+    end = today.strftime("%Y-%m-%d")
 
-    df = try_ak(ak.stock_lhb_detail_em, start_date=start, end_date=end)
-    if df is None:
-        out["_status"] = "ok"
-        return out
+    # Eastmoney datacenter LHB API
+    filter_str = (
+        f'(TRADE_DATE>=\'{start}\')'
+        f'(TRADE_DATE<=\'{end}\')'
+        f'(SECURITY_CODE=\"{code}\")'
+    )
+    resp = _em_get(EM_DATACENTER, params={
+        "reportName": "RPT_LHB_DETAIL",
+        "columns": "ALL",
+        "filter": filter_str,
+        "pageNumber": "1",
+        "pageSize": "200",
+        "sortTypes": "-1",
+        "sortColumns": "TRADE_DATE",
+        "source": "WEB",
+        "client": "WEB",
+    })
 
-    from backend.app.services.fetchers.utils import find_col
-    code_col = find_col(df, ["代码", "股票代码"])
-    if not code_col:
-        out["_status"] = "ok"
-        return out
+    rows = []
+    if resp and resp.get("success"):
+        rows = (resp.get("result") or {}).get("data") or []
 
-    rows = df[df[code_col].astype(str).str.strip() == code]
-    if rows.empty:
+    if not rows:
         out["_status"] = "ok"
         return out
 
     all_seats = []
-    for _, r in rows.iterrows():
-        seat = str(r.get("营业部名称", ""))
-        buy = to_num(r.get("买入金额") or r.get("买入额"))
-        sell = to_num(r.get("卖出金额") or r.get("卖出额"))
+    for r in rows:
+        seat = str(r.get("OPERATEDEPT_NAME", ""))
+        buy = to_num(r.get("BUY_AMT"))
+        sell = to_num(r.get("SELL_AMT"))
         net = ((buy or 0) - (sell or 0)) if (buy or sell) else None
         all_seats.append({
-            "date": str(r.get("上榜日期", r.get("日期", ""))),
+            "date": str(r.get("TRADE_DATE", "")),
             "seat": seat, "buy": buy, "sell": sell, "net": net,
-            "reason": str(r.get("上榜原因", "")),
+            "reason": str(r.get("LHB_REASON", "")),
         })
 
     by_date = defaultdict(list)

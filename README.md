@@ -8,7 +8,7 @@
 |------|------|
 | 后端 | Python 3.11 + FastAPI + Function Calling（DeepSeek / OpenAI 兼容） |
 | 工具层 | LangChain `@tool`，12 个领域工具 |
-| 数据 | akshare、baostock、东方财富（`backend/app/services/fetchers/`） |
+| 数据 | 东方财富直连 HTTP API（`backend/app/services/fetchers/`） |
 | 前端 | **Vue 3 + Vite**（主）；Streamlit（旧版保留） |
 | 会话 | SQLite（`data/sessions.db`），按访客 Cookie 隔离 |
 
@@ -22,6 +22,7 @@
 |------|------|------|------|------|
 | 2026-06-16 | 流式输出 | 用户发消息后等 30-90s 才有完整回复，期间只显示「思考中…」 | Agent 全流程（Plan → 多轮工具 → Verify → 格式修正）全部完成后一次性返回 JSON，前端无中间进度 | 新增 SSE 流式端点（`/api/chat/{id}/stream`、`/api/chat/stream/continue`），保留原 REST 端点兼容。`llm.py` 新增 `async_stream_llm()` 用 httpx.stream() 调用 DeepSeek；`agent.py` 新增 `_run_chat_loop_stream()` 将 Plan/工具/推理进度以 SSE 事件实时推送，最终结论逐 token 流式输出；`App.vue` 改用 ReadableStream 消费 SSE，增量渲染 Markdown。跳过 Verify + Format enforcement（省 10-20s），靠 System Prompt 保证输出质量 |
 | 2026-06-16 | 追问记忆 | 同一对话里追问同一支股票（如「贵州茅台现在能买吗」），Agent **重新调用 resolve_stock_code → 全量拉数据**，完全忽略上轮已获取的数据 | System Prompt 内部指令冲突：「你必须先调用 resolve_stock_code」（强制）vs「追问优先用已有 tool 结果」（弱建议）。LLM 优先服从强制指令，每次都重新 resolve 触发全量链条。Plan Prompt 也未检查已有数据 | ① System Prompt「确定标的」拆为三种场景：首次分析（resolve）/ 追问同一标的（**禁止 resolve**，直接复用）/ 切换标的（重新 resolve）；追问行改为「**禁止调用工具**」。② Plan Prompt 新增「第一步：检查上下文已有数据」。③ Plan 注入时追加 `⚠️ 上下文已有该标的的代码和工具数据` 提醒。④ `_needs_plan` 阈值 24→80 字符，追问时更激进跳过 Plan |
+| 2026-06-16 | 数据源迁移 | akshare 接口频繁超时、版本升级导致函数名/列名变动；baostock 需登录且仅覆盖 K 线 | akshare 本质是爬东方财富网页再封装，baostock 功能有限。两套依赖增加维护负担 | **全部替换为东方财富 HTTP API 直连**。改动 14 个文件：`utils.py` 新增 `em_kline`/`em_realtime`/`em_datacenter` 等 10 个东方财富 API 封装函数；12 个 fetcher + `market_data.py` + `tools.py` 全部改为直连 push2/datacenter API。删除 `akshare`/`baostock` 依赖。结果：零年费、响应更快、覆盖完整（含实时 ETF 折溢价/IOPV），55 个测试全部通过 |
 | 2026-06-10 | 上下文压缩 | 首诊 4 轮工具拉完后，**第一次追问**就触发压缩；追问「ROE / 股息率具体多少」时数字不准或让 Agent 重复调工具 | ① 保留窗口仅 **3 轮**，典型完整首诊正好 **4 轮**，累计 >3 即压；② 摘要仅 **200 字**，输入节选 **400 字符/条**，财务类 tool JSON（近 2000 字）信息损失大；③ 与 System Prompt「追问优先用已有 tool 结果」冲突 | **方案 B**（`agent.py`）：`MAX_TOOL_ROUNDS_KEPT` **3→5**（首诊 4 轮 + 1 次追问内不压）；`SUMMARY_MAX_CHARS` **200→600**；`TOOL_SNIPPET_CHARS` **400→800**；`MAX_TOOL_SNIPPETS` **8→12**。基准见下文「上下文压缩 → 效果」 |
 
 ---
@@ -403,7 +404,7 @@ curl -s http://127.0.0.1/health
 
 - SQLite 适合单机；多实例需 Redis 等共享存储
 - 主要覆盖 **A 股个股与场内 ETF**
-- akshare / 东方财富受网络环境影响
+- 东方财富 API 受网络环境影响
 - 长分析可能数分钟，Nginx `proxy_read_timeout` 已设 300s
 
 ## 后续方向

@@ -1,6 +1,6 @@
 """Dimension 4 · A-share 同业对标 — 同行业公司 PE/PB 分位对比.
 
-Data: akshare stock_board_industry_cons_em + eastmoney push2.
+Data: eastmoney push2 API.
 """
 
 from __future__ import annotations
@@ -9,12 +9,11 @@ import logging
 from typing import Any
 
 import numpy as np
+import requests
 
 from backend.app.services.fetchers.utils import (
-    normalize_code,
-    safe_fetch,
-    to_num,
-    try_ak,
+    _em_get, EM_PUSH2, EM_UT, eastmoney_secid,
+    normalize_code, safe_fetch, to_num, _HEADERS,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,22 +26,14 @@ def fetch_peers(ticker: str, industry: str = "", top_n: int = 10) -> dict[str, A
 
 def _fetch(code: str, industry: str, top_n: int) -> dict:
     out: dict[str, Any] = {}
-    import akshare as ak
 
-    # 1. Target metrics (from eastmoney push2)
-    target = _get_stock_metrics(code)
+    # 1. Target metrics from eastmoney push2
+    target = _em_stock_metrics(code)
     out["target"] = target
 
-    # 2. Find industry
+    # 2. Find industry from eastmoney if not provided
     if not industry:
-        df_info = try_ak(ak.stock_individual_info_em, symbol=code)
-        if df_info is not None:
-            try:
-                df_info = df_info.set_index("item")
-                if "行业" in df_info.index:
-                    industry = str(df_info.loc["行业", "value"])
-            except Exception:
-                pass
+        industry = _em_get_industry(code)
 
     if not industry:
         out["peers"] = []
@@ -50,20 +41,18 @@ def _fetch(code: str, industry: str, top_n: int) -> dict:
         out["_status"] = "ok"
         return out
 
-    # 3. Get peer list from industry board
-    df_board = try_ak(ak.stock_board_industry_cons_em, symbol=industry)
-    if df_board is None or "代码" not in df_board.columns:
+    # 3. Get peer list from eastmoney clist filtered by industry
+    peer_codes = _em_industry_peers(industry, exclude=code)
+    if not peer_codes:
         out["peers"] = []
         out["peer_count"] = 0
         out["_status"] = "ok"
         return out
 
-    peer_codes = [c for c in df_board["代码"].astype(str).str.strip() if c != code]
-
-    # 4. Get metrics for each peer (limit to 20 to avoid rate limiting)
+    # 4. Get metrics for each peer (limit to 20)
     peer_metrics = []
     for pc in peer_codes[:20]:
-        m = _get_stock_metrics(pc)
+        m = _em_stock_metrics(pc)
         if m.get("name"):
             peer_metrics.append({"code": pc, **m})
 
@@ -89,26 +78,61 @@ def _fetch(code: str, industry: str, top_n: int) -> dict:
     return out
 
 
-def _get_stock_metrics(code: str) -> dict[str, Any]:
+def _em_get_industry(code: str) -> str | None:
+    """Get industry name from eastmoney push2 stock info."""
+    try:
+        secid = eastmoney_secid(code)
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
+            "secid": secid, "fields": "f127", "ut": EM_UT,
+        })
+        data = (resp or {}).get("data") or {}
+        ind = data.get("f127", "")
+        return str(ind).strip() if ind else None
+    except Exception:
+        return None
+
+
+def _em_industry_peers(industry: str, exclude: str = "", limit: int = 50) -> list[str]:
+    """Get peer stock codes in the same industry from eastmoney clist."""
+    codes = []
+    try:
+        params = {
+            "pn": "1", "pz": str(limit),
+            "po": "1", "np": "1",
+            "ut": EM_UT,
+            "fltt": "2", "invt": "2",
+            "fid": "f20",
+            "fs": f"b:{industry}",
+            "fields": "f12",
+        }
+        resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
+        if resp:
+            items = (resp.get("data") or {}).get("diff") or []
+            for item in items:
+                c = str(item.get("f12", "")).strip()
+                if c and c != exclude:
+                    codes.append(c)
+    except Exception:
+        pass
+    return codes
+
+
+def _em_stock_metrics(code: str) -> dict[str, Any]:
     """Get brief metrics via eastmoney push2."""
     try:
-        import requests
-        from backend.app.services.fetchers.utils import eastmoney_secid
         secid = eastmoney_secid(code)
-        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f43,f162,f167,f116,f170"
-        r = requests.get(url, timeout=8, proxies={"http": None, "https": None},
-                        headers={"User-Agent": "Mozilla/5.0"})
-        data = r.json().get("data") or {}
-        name = data.get("f58", code)
-        price_raw = data.get("f43")
+        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f43,f162,f167,f116,f170&ut={EM_UT}"
+        r = requests.get(url, timeout=8, proxies={"http": None, "https": None}, headers=_HEADERS)
+        data = (r.json().get("data") or {})
 
         def _pe(v):
             n = to_num(v)
             return round(n / 100, 2) if n and n > 100 else n
 
+        name = data.get("f58", code)
         return {
             "name": name if name and not name.isdigit() else code,
-            "price": _pe(price_raw),
+            "price": _pe(data.get("f43")),
             "pe_ttm": _pe(data.get("f162")),
             "pb": _pe(data.get("f167")),
             "market_cap": to_num(data.get("f116")),

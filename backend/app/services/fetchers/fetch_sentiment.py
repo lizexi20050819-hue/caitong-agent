@@ -11,11 +11,8 @@ from typing import Any
 import requests
 
 from backend.app.services.fetchers.utils import (
-    normalize_code,
-    safe_fetch,
-    try_ak,
-    _HEADERS,
-    _TIMEOUT,
+    _em_get, EM_DATACENTER,
+    normalize_code, safe_fetch, _HEADERS, _TIMEOUT,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,31 +28,13 @@ def fetch_sentiment(ticker: str, stock_name: str = "") -> dict[str, Any]:
 
 def _fetch(code: str, stock_name: str) -> dict:
     out: dict[str, Any] = {}
-    import akshare as ak
 
-    # 1. News
-    df_news = try_ak(ak.stock_news_em, symbol=code)
-    news = []
-    if df_news is not None:
-        for _, r in df_news.head(30).iterrows():
-            title = str(r.get("标题", r.get("title", "")))
-            news.append({
-                "title": title[:120],
-                "time": str(r.get("发布时间", r.get("pub_time", ""))),
-                "sentiment": _simple_sentiment(title),
-            })
+    # 1. News from eastmoney datacenter
+    news = _fetch_em_news(code)
     out["news"] = news
 
     # 2. Announcements
-    df_ann = try_ak(ak.stock_notice_report, symbol=code)
-    announcements = []
-    if df_ann is not None and "标题" in df_ann.columns:
-        for _, r in df_ann.head(10).iterrows():
-            announcements.append({
-                "title": str(r["标题"])[:120],
-                "date": str(r.get("日期", r.get("公告日期", ""))),
-                "type": str(r.get("类型", r.get("公告类型", ""))),
-            })
+    announcements = _fetch_em_announcements(code)
     out["announcements"] = announcements
 
     # 3. Hot trends
@@ -69,6 +48,63 @@ def _fetch(code: str, stock_name: str) -> dict:
     out["sentiment_verdict"] = "偏乐观" if score >= 60 else "偏悲观" if score <= 40 else "中性"
     out["_status"] = "ok"
     return out
+
+
+def _fetch_em_news(code: str) -> list[dict]:
+    """Fetch news from eastmoney."""
+    news = []
+    try:
+        filter_str = f'(SECURITY_CODE="{code}")'
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_STOCK_NEWS",
+            "columns": "ALL",
+            "filter": filter_str,
+            "pageNumber": "1",
+            "pageSize": "30",
+            "sortTypes": "-1",
+            "sortColumns": "PUB_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            for item in (resp.get("result") or {}).get("data") or []:
+                title = str(item.get("NEWS_TITLE", ""))
+                news.append({
+                    "title": title[:120],
+                    "time": str(item.get("PUB_DATE", "")),
+                    "sentiment": _simple_sentiment(title),
+                })
+    except Exception:
+        pass
+    return news
+
+
+def _fetch_em_announcements(code: str) -> list[dict]:
+    """Fetch announcements from eastmoney."""
+    announcements = []
+    try:
+        filter_str = f'(SECURITY_CODE="{code}")'
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_NOTICE_INFO",
+            "columns": "ALL",
+            "filter": filter_str,
+            "pageNumber": "1",
+            "pageSize": "10",
+            "sortTypes": "-1",
+            "sortColumns": "NOTICE_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            for item in (resp.get("result") or {}).get("data") or []:
+                announcements.append({
+                    "title": str(item.get("NOTICE_TITLE", ""))[:120],
+                    "date": str(item.get("NOTICE_DATE", "")),
+                    "type": str(item.get("NOTICE_TYPE", "")),
+                })
+    except Exception:
+        pass
+    return announcements
 
 
 def _simple_sentiment(text: str) -> str:

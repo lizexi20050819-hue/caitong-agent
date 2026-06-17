@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from backend.app.services.fetchers.utils import normalize_code, safe_fetch, to_num, try_ak
+from backend.app.services.fetchers.utils import (
+    _em_get, EM_DATACENTER, normalize_code, safe_fetch, to_num,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,29 +21,33 @@ def fetch_research(ticker: str) -> dict[str, Any]:
 
 def _fetch(code: str) -> dict:
     out: dict[str, Any] = {}
-    import akshare as ak
 
-    # ── 研报列表 ──────────────────────────────────────────────────────────
-    # stock_research_report_em returns 16 columns, fixed positions:
-    #   [0]=序号 [1]=股票代码 [2]=股票简称 [3]=研报标题
-    #   [4]=评级 [5]=研究机构 [6]=分析师 [13]=行业 [14]=日期
-    #   [7-12]=2026/27/28 EPS和PE预测
-    df = try_ak(ak.stock_research_report_em, symbol=code)
+    # ── 研报列表 from eastmoney datacenter ─────────────────────────────────
     reports = []
-    if df is not None and not df.empty:
-        for _, r in df.head(20).iterrows():
-            raw_rating = str(r.iloc[4]) if len(r) > 4 else ""
+    resp = _em_get(EM_DATACENTER, params={
+        "reportName": "RPT_STOCK_RESEARCH",
+        "columns": "ALL",
+        "filter": f'(SECURITY_CODE="{code}")',
+        "pageNumber": "1",
+        "pageSize": "20",
+        "sortTypes": "-1",
+        "sortColumns": "PUB_DATE",
+        "source": "WEB",
+        "client": "WEB",
+    })
+    if resp and resp.get("success"):
+        for item in (resp.get("result") or {}).get("data") or []:
+            raw_rating = str(item.get("RATING", ""))
             reports.append({
-                "date": str(r.iloc[14])[:10] if len(r) > 14 else "",
-                "institution": str(r.iloc[5]) if len(r) > 5 else "",
-                "analyst": str(r.iloc[6]) if len(r) > 6 else "",
+                "date": str(item.get("PUB_DATE", ""))[:10],
+                "institution": str(item.get("ORG_NAME", "")),
+                "analyst": str(item.get("ANALYST_NAME", "")),
                 "rating": RATINGS_CN.get(raw_rating, raw_rating),
                 "rating_raw": raw_rating,
-                "title": str(r.iloc[3])[:100] if len(r) > 3 else "",
-                # Extract EPS forecasts from cols 7/9/11
-                "eps_2026": to_num(r.iloc[7]) if len(r) > 7 else None,
-                "eps_2027": to_num(r.iloc[9]) if len(r) > 9 else None,
-                "eps_2028": to_num(r.iloc[11]) if len(r) > 11 else None,
+                "title": str(item.get("REPORT_TITLE", ""))[:100],
+                "eps_2026": to_num(item.get("EPS_2026") or item.get("FORECAST_EPS1")),
+                "eps_2027": to_num(item.get("EPS_2027") or item.get("FORECAST_EPS2")),
+                "eps_2028": to_num(item.get("EPS_2028") or item.get("FORECAST_EPS3")),
             })
     out["reports"] = reports
 
@@ -64,19 +70,31 @@ def _fetch(code: str) -> dict:
 
     out["rating_summary"] = summary
 
-    # ── 盈利预测 (同花顺源, 列: 年份/预测人数/最小值/均值/最大值/行业平均数) ──
-    df_eps = try_ak(ak.stock_profit_forecast_ths, symbol=code)
-    if df_eps is not None and not df_eps.empty:
-        year_col = df_eps.columns[0]
-        latest_year = df_eps[year_col].max()
-        row = df_eps[df_eps[year_col] == latest_year].iloc[0]
-        out["earnings_forecast"] = {
-            "预测年度": str(latest_year),
-            "分析师数量": int(row.iloc[1]) if len(row) > 1 and row.iloc[1] else 0,
-            "EPS预测均值(元)": to_num(row.iloc[3]) if len(row) > 3 else None,
-            "EPS预测最小值": to_num(row.iloc[2]) if len(row) > 2 else None,
-            "EPS预测最大值": to_num(row.iloc[4]) if len(row) > 4 else None,
-        }
+    # ── 盈利预测 from eastmoney datacenter ────────────────────────────────
+    resp_eps = _em_get(EM_DATACENTER, params={
+        "reportName": "RPT_STOCK_FORECAST",
+        "columns": "ALL",
+        "filter": f'(SECURITY_CODE="{code}")',
+        "pageNumber": "1",
+        "pageSize": "1",
+        "sortTypes": "-1",
+        "sortColumns": "FORECAST_YEAR",
+        "source": "WEB",
+        "client": "WEB",
+    })
+    if resp_eps and resp_eps.get("success"):
+        items = (resp_eps.get("result") or {}).get("data") or []
+        if items:
+            item = items[0]
+            out["earnings_forecast"] = {
+                "预测年度": str(item.get("FORECAST_YEAR", "")),
+                "分析师数量": int(item.get("ANALYST_COUNT", 0)),
+                "EPS预测均值(元)": to_num(item.get("EPS_AVG")),
+                "EPS预测最小值": to_num(item.get("EPS_MIN")),
+                "EPS预测最大值": to_num(item.get("EPS_MAX")),
+            }
+        else:
+            out["earnings_forecast"] = {"分析师数量": 0}
     else:
         out["earnings_forecast"] = {"分析师数量": 0}
 

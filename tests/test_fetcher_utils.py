@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from backend.app.services.fetchers.utils import (
+    eastmoney_secid,
     normalize_code,
     pct_change,
     safe_div,
     safe_fetch,
-    to_baostock_code,
     to_num,
     to_pct,
     to_yi,
@@ -20,10 +20,10 @@ def test_normalize_code_strips_suffix():
     assert normalize_code(" 600519 ") == "600519"
 
 
-def test_to_baostock_code_exchange():
-    assert to_baostock_code("600519") == "sh.600519"
-    assert to_baostock_code("000001") == "sz.000001"
-    assert to_baostock_code("300750") == "sz.300750"
+def test_eastmoney_secid():
+    assert eastmoney_secid("600519") == "1.600519"
+    assert eastmoney_secid("000001") == "0.000001"
+    assert eastmoney_secid("300750") == "0.300750"
 
 
 def test_to_num_and_pct():

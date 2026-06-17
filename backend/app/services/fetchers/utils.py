@@ -1,15 +1,14 @@
 """Shared utilities for all A-share fetchers.
 
-IMPORTANT: This module patches the system proxy on import to bypass Clash/SOCKS
-proxies for Chinese financial data sources.  akshare internally uses requests
-which inherits system proxy settings — this patch ensures domestic API calls
-go directly without going through SOCKS proxy.
+All data is sourced directly from 东方财富 (Eastmoney) HTTP APIs —
+no akshare / baostock dependency.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import date, timedelta
 from typing import Any
 
@@ -18,30 +17,27 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://quote.eastmoney.com/",
+}
 _TIMEOUT = 15
 
 # ── Proxy bypass for Chinese financial data sources ─────────────────────────
-# Clash/Sing-box SOCKS/TUN proxies block domestic financial API calls.
-# We bypass the system proxy for all Chinese financial domains so that
-# akshare (which uses requests internally) can reach them directly.
 
 _FINANCIAL_DOMAINS = (
     "eastmoney.com,"
     "push2.eastmoney.com,"
-    "eastmoney,"
+    "push2his.eastmoney.com,"
+    "datacenter.eastmoney.com,"
+    "dcfm.eastmoney.com,"
+    "fund.eastmoney.com,"
     "dfcfw.com,"
     "10jqka.com.cn,"
     "sina.com.cn,"
     "sinaimg.cn,"
-    "qq.com,"
-    "gtimg.cn,"
-    "xueqiu.com,"
     "cninfo.com.cn,"
     "hexun.com,"
-    "tushare.pro,"
-    "akshare,"
-    "baostock,"
 )
 
 
@@ -52,7 +48,6 @@ def _patch_proxy_for_finance() -> None:
         new_no_proxy = f"{existing},{_FINANCIAL_DOMAINS}" if existing else _FINANCIAL_DOMAINS
         os.environ["NO_PROXY"] = new_no_proxy
         os.environ["no_proxy"] = new_no_proxy
-        # Also unset explicit proxy env vars if they point to SOCKS
         for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             val = os.environ.get(var, "")
             if "socks" in val.lower():
@@ -61,6 +56,21 @@ def _patch_proxy_for_finance() -> None:
 
 
 _patch_proxy_for_finance()
+
+# ── Eastmoney API base URLs ──────────────────────────────────────────────────
+
+EM_PUSH2 = "https://push2.eastmoney.com/api/qt"
+EM_PUSH2_HIS = "https://push2his.eastmoney.com/api/qt"
+EM_DATACENTER = "https://datacenter.eastmoney.com/api/data/v1/get"
+EM_FUND = "https://fund.eastmoney.com"
+# UT token: anti-scraping checksum used by push2 APIs (stable since 2018)
+EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
+
+# push2 field → description (common subset)
+EM_FIELDS_SNAPSHOT = "f2,f3,f12,f14,f20,f21,f43,f44,f45,f57,f58,f116,f162,f167,f170"
+# f2=new price, f3=change%, f12=code, f14=name, f20=mkt cap, f21=circ mkt cap,
+# f43=latest, f44=high, f45=low(pre close?), f57=code, f58=name,
+# f116=total mkt cap, f162=pe_ttm, f167=pb, f170=volume ratio
 
 
 # ── safe wrappers ────────────────────────────────────────────────────────────
@@ -117,17 +127,11 @@ def pct_change(old: float | None, new: float | None) -> float | None:
     return round((new / old - 1) * 100, 2)
 
 
-# ── ticker helpers (A-share only) ────────────────────────────────────────────
+# ── ticker helpers ───────────────────────────────────────────────────────────
 
 def normalize_code(ticker: str) -> str:
     """Normalize any A-share ticker to 6-digit code."""
     return ticker.strip().upper().replace(".SS", "").replace(".SZ", "")[:6]
-
-
-def to_baostock_code(code: str) -> str:
-    """Convert 6-digit code to baostock format: sh.XXXXXX or sz.XXXXXX."""
-    c = normalize_code(code)
-    return f"sh.{c}" if c.startswith(("5", "6", "9")) else f"sz.{c}"
 
 
 def eastmoney_secid(code: str) -> str:
@@ -159,39 +163,323 @@ def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-def try_ak(func, *args, timeout: int = 10, **kwargs):
-    """Call an akshare function with timeout, return None on failure.
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Eastmoney HTTP helpers
+# ═══════════════════════════════════════════════════════════════════════════════
 
-    Uses a thread-based timeout to prevent hanging behind Clash proxy.
-    """
-    import threading
 
-    result_container: list = []
-    exception_container: list[Exception] = []
-
-    def _target():
-        try:
-            r = func(*args, **kwargs)
-            result_container.append(r)
-        except Exception as e:
-            exception_container.append(e)
-
-    t = threading.Thread(target=_target, daemon=True)
-    t.start()
-    t.join(timeout=timeout)
-
-    if t.is_alive():
-        logger.debug("akshare %s timed out after %ds", getattr(func, "__name__", str(func)), timeout)
-        return None  # still running — abandon
-
-    if exception_container:
-        logger.debug("akshare %s failed: %s", getattr(func, "__name__", str(func)), exception_container[0])
+def _em_get(url: str, params: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
+    """GET an eastmoney API, return parsed JSON data or None on failure."""
+    try:
+        r = requests.get(
+            url,
+            params=params or {},
+            headers=_HEADERS,
+            timeout=timeout,
+            proxies={"http": None, "https": None},
+        )
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        logger.debug("eastmoney request failed: %s", url[:120])
         return None
 
-    if result_container:
-        result = result_container[0]
-        if result is not None and hasattr(result, "empty") and not result.empty:
-            return result
-        if isinstance(result, (list, dict)) and len(result) > 0:
-            return result
-    return None
+
+def _em_post(url: str, json_data: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
+    """POST to an eastmoney API, return parsed JSON data or None on failure."""
+    try:
+        r = requests.post(
+            url,
+            json=json_data or {},
+            headers=_HEADERS,
+            timeout=timeout,
+            proxies={"http": None, "https": None},
+        )
+        r.raise_for_status()
+        return r.json()
+    except Exception:
+        logger.debug("eastmoney POST failed: %s", url[:120])
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Eastmoney K-line (replaces baostock)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# push2 K-line fields: date, open, close, high, low, volume, amount,
+# amplitude, change%, change, turnover%
+# NOTE: f116 (MarketCap), f162 (peTTM), f167 (pb) were removed by eastmoney;
+# use em_realtime() for those instead.
+EM_KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+
+
+def em_kline(
+    code: str,
+    days: int = 400,
+    freq: str = "d",
+    fqt: int = 1,
+) -> pd.DataFrame:
+    """Fetch daily K-line from eastmoney push2 (replaces baostock).
+
+    Returns DataFrame with columns:
+    Date, Open, Close, High, Low, Volume, Amount, Amplitude,
+    ChangePct, Change, Turnover
+    """
+    secid = eastmoney_secid(code)
+    klt_map = {"d": "101", "w": "102", "m": "103"}
+    klt = klt_map.get(freq, "101")
+
+    end = _TODAY
+    start = end - timedelta(days=days + 30)
+
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": EM_KLINE_FIELDS2,
+        "klt": klt,
+        "fqt": str(fqt),
+        "beg": start.strftime("%Y%m%d"),
+        "end": end.strftime("%Y%m%d"),
+        "lmt": str(days + 30),
+        "ut": EM_UT,
+    }
+
+    resp = _em_get(f"{EM_PUSH2_HIS}/stock/kline/get", params=params)
+    if resp is None:
+        return _empty_history()
+
+    data = resp.get("data")
+    if data is None:
+        return _empty_history()
+
+    klines = data.get("klines") or []
+    if not klines:
+        return _empty_history()
+
+    rows = [line.split(",") for line in klines]
+    df = pd.DataFrame(rows, columns=[
+        "Date", "Open", "Close", "High", "Low", "Volume",
+        "Amount", "Amplitude", "ChangePct", "Change", "Turnover",
+    ])
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"]).set_index("Date")
+    for col in ["Open", "Close", "High", "Low", "Volume", "Amount",
+                 "Amplitude", "ChangePct", "Change", "Turnover"]:
+        if col in df:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df.dropna(subset=["Close"]) if "Close" in df else df
+
+
+def em_realtime(code: str) -> dict:
+    """Eastmoney push2 real-time snapshot (already used by market_data.py).
+
+    Returns dict with keys: name, price, previous_close, market_cap, pe_ttm, pb.
+    """
+    try:
+        secid = eastmoney_secid(code)
+        fields = "f57,f58,f43,f44,f45,f116,f162,f167"
+        params = {"secid": secid, "fields": fields, "ut": EM_UT}
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params=params)
+        data = (resp or {}).get("data") or {}
+        return {
+            "name": data.get("f58", code),
+            "price": _em_parse_num(data.get("f43"), divisor=100.0),
+            "previous_close": _em_parse_num(data.get("f45"), divisor=100.0),
+            "market_cap": to_num(data.get("f116")),
+            # PE and PB are always scaled x100 in eastmoney push2 API
+            "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f162"))),
+            "pb": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f167"))),
+        }
+    except Exception:
+        return {}
+
+
+def _em_parse_num(raw, divisor: float = 1.0) -> float | None:
+    """Parse eastmoney scaled number."""
+    try:
+        v = float(raw)
+        if divisor != 1.0 and v > 10000:
+            v = v / divisor
+        return round(v, 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def em_stock_name(code: str) -> str | None:
+    """Quick stock name lookup from eastmoney push2."""
+    try:
+        secid = eastmoney_secid(code)
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
+            "secid": secid, "fields": "f58", "ut": EM_UT,
+        })
+        return ((resp or {}).get("data") or {}).get("f58")
+    except Exception:
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Eastmoney stock / fund list (replaces akshare stock_info_a_code_name etc.)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_stock_list_cache: dict[str, str] | None = None
+_fund_list_cache: list[dict] | None = None
+
+
+def em_stock_map() -> dict[str, str]:
+    """5000+ A-share name → code mapping (cached in memory)."""
+    global _stock_list_cache
+    if _stock_list_cache is not None:
+        return _stock_list_cache
+
+    result: dict[str, str] = {}
+    try:
+        # API caps pz at 100 regardless of requested size — we need ~56 pages
+        # for 5533 stocks. Fetch 60 to be safe, with a short delay to avoid
+        # triggering eastmoney anti-scraping rate limits.
+        total_count = None
+        for page in range(1, 61):
+            params = {
+                "pn": str(page), "pz": "100",
+                "po": "1", "np": "1",
+                "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+                "fltt": "2", "invt": "2",
+                "fid": "f3",
+                "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                "fields": "f12,f14",
+            }
+            # Retry up to 2 times on failure (rate limiting, transient errors)
+            resp = None
+            for attempt in range(2):
+                resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
+                if resp is not None:
+                    break
+                time.sleep(0.5)
+            if resp is None:
+                logger.debug("Stock list page %d failed after retries, stopping", page)
+                break
+            data = resp.get("data") or {}
+            if total_count is None:
+                total_count = data.get("total", 0)
+            items = data.get("diff") or []
+            if not items:
+                break
+            for item in items:
+                name = str(item.get("f14", "")).strip()
+                code = str(item.get("f12", "")).strip()
+                if name and code:
+                    result[name] = code
+            # Stop if we've fetched all known stocks
+            if total_count and len(result) >= total_count:
+                break
+            # Small delay between pages to avoid rate limiting
+            if page > 1:
+                time.sleep(0.1)
+    except Exception:
+        logger.warning("Failed to load stock list from eastmoney")
+        _stock_list_cache = {}
+        return _stock_list_cache
+
+    _stock_list_cache = result
+    return result
+
+
+def em_fund_map() -> dict[str, list[dict]]:
+    """Fund name → [{code, name, type}] mapping from eastmoney (cached)."""
+    global _fund_list_cache
+    if _fund_list_cache is not None:
+        fund_map: dict[str, list[dict]] = {}
+        for item in _fund_list_cache:
+            name = item["name"]
+            fund_map.setdefault(name, []).append(item)
+        return fund_map
+
+    items: list[dict] = []
+    try:
+        # Eastmoney fund list API — pz capped at 100, need ~16 pages for ~1500 funds
+        total_count = None
+        for page in range(1, 21):
+            params = {
+                "pn": str(page), "pz": "100",
+                "po": "1", "np": "1",
+                "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+                "fltt": "2", "invt": "2",
+                "fid": "f3",
+                "fs": "b:MK0021,b:MK0022,b:MK0023,b:MK0024",  # ETF, LOF, etc.
+                "fields": "f12,f14,f3",  # code, name, type
+            }
+            resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
+            if resp is None:
+                break
+            data = resp.get("data") or {}
+            if total_count is None:
+                total_count = data.get("total", 0)
+            data_items = data.get("diff") or []
+            if not data_items:
+                break
+            for item in data_items:
+                code = str(item.get("f12", "")).strip()
+                name = str(item.get("f14", "")).strip()
+                ftype = str(item.get("f3", "")).strip()
+                if code and name:
+                    items.append({"code": code, "name": name, "type": ftype})
+            if total_count and len(items) >= total_count:
+                break
+    except Exception:
+        logger.warning("Failed to load fund list from eastmoney")
+
+    _fund_list_cache = items
+    fund_map: dict[str, list[dict]] = {}
+    for item in items:
+        name = item["name"]
+        fund_map.setdefault(name, []).append(item)
+    return fund_map
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Eastmoney datacenter (financial reports, research, etc.)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def em_datacenter(
+    report_name: str,
+    columns: str = "ALL",
+    *,
+    filter_str: str = "",
+    page_size: int = 50,
+    page_number: int = 1,
+    sort_columns: str = "",
+    sort_types: str = "-1",
+) -> dict | None:
+    """Generic eastmoney datacenter API call.
+
+    Args:
+        report_name: e.g. "RPT_DMSK_FN_MAININDICATOR"
+        columns: comma-separated field codes or "ALL"
+        filter_str: filter expression, e.g. '(SECURITY_CODE="600519")'
+        page_size: items per page
+        page_number: page number
+        sort_columns: column to sort by
+        sort_types: -1 desc, 1 asc
+    """
+    params = {
+        "reportName": report_name,
+        "columns": columns,
+        "filter": filter_str,
+        "pageNumber": str(page_number),
+        "pageSize": str(page_size),
+        "sortTypes": sort_types,
+        "sortColumns": sort_columns,
+        "source": "WEB",
+        "client": "WEB",
+    }
+    return _em_get(EM_DATACENTER, params=params, timeout=20)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Legacy helpers (kept for minimal compat, will phase out)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _empty_history() -> pd.DataFrame:
+    return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume",
+                                  "Amount", "Amplitude", "ChangePct", "Change", "Turnover"])

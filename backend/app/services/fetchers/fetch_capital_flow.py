@@ -1,6 +1,6 @@
 """Dimension 12 · A-share 资金流向 — 北向 / 融资融券 / 大宗 / 解禁.
 
-All data via akshare.
+Data sourced directly from eastmoney HTTP APIs.
 """
 
 from __future__ import annotations
@@ -10,10 +10,8 @@ from datetime import date
 from typing import Any
 
 from backend.app.services.fetchers.utils import (
-    normalize_code,
-    safe_fetch,
-    to_num,
-    try_ak,
+    _em_get, EM_DATACENTER, EM_PUSH2_HIS, EM_UT,
+    eastmoney_secid, normalize_code, safe_fetch, to_num,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,11 +24,11 @@ def fetch_capital_flow(ticker: str) -> dict[str, Any]:
 
 def _fetch(code: str) -> dict:
     out: dict[str, Any] = {}
-    import akshare as ak
 
-    _fill_northbound(out, code, ak)
-    _fill_block_trades(out, code, ak)
-    _fill_restricted_shares(out, code, ak)
+    _fill_northbound(out, code)
+    _fill_margin(out, code)
+    _fill_block_trades(out, code)
+    _fill_restricted_shares(out, code)
 
     out["_status"] = "ok"
     return out
@@ -38,76 +36,108 @@ def _fetch(code: str) -> dict:
 
 # ── 北向资金 ─────────────────────────────────────────────────────────────────
 
-def _fill_northbound(out: dict, code: str, ak) -> None:
+def _fill_northbound(out: dict, code: str) -> None:
     nb: dict[str, Any] = {"hold_shares": None, "hold_pct": None, "hold_mcap": None,
                           "net_buy_5d": None, "net_buy_20d": None, "trend": "无数据"}
-    df = try_ak(ak.stock_hsgt_individual_em, symbol=code)
-    if df is not None and not df.empty:
-        from backend.app.services.fetchers.utils import find_col
-        share_col = find_col(df, ["持股数量", "当日持股数量"])
-        pct_col = find_col(df, ["持股数量占A股百分比", "持股比例"])
-        mcap_col = find_col(df, ["持股市值", "当日持股市值"])
-        chg_col = find_col(df, ["当日净流入资金", "当日净持股", "当日持仓变动", "当日增持"])
+    try:
+        # Northbound holdings from eastmoney datacenter
+        filter_str = (
+            f'(SECURITY_CODE="{code}")'
+            f'(END_DATE>\'{date.today().replace(day=1).strftime("%Y-%m-%d")}\')'
+        )
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_HK_HOLD_INFO",
+            "columns": "ALL",
+            "filter": filter_str,
+            "pageNumber": "1",
+            "pageSize": "30",
+            "sortTypes": "-1",
+            "sortColumns": "END_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            rows = (resp.get("result") or {}).get("data") or []
+            if rows:
+                latest = rows[0]
+                nb["hold_shares"] = to_num(latest.get("HOLD_NUM"))
+                nb["hold_pct"] = to_num(latest.get("HOLD_RATIO"))
+                nb["hold_mcap"] = to_num(latest.get("HOLD_VAL"))
 
-        latest = df.iloc[-1]
-        nb["hold_shares"] = to_num(latest.get(share_col)) if share_col else None
-        nb["hold_pct"] = to_num(latest.get(pct_col)) if pct_col else None
-        nb["hold_mcap"] = to_num(latest.get(mcap_col)) if mcap_col else None
+                # Calculate net buy from recent changes
+                changes = [to_num(r.get("NET_BUY") or 0) or 0 for r in rows[:20]]
+                nb["net_buy_5d"] = round(sum(changes[:5]), 2)
+                nb["net_buy_20d"] = round(sum(changes), 2)
 
-        if chg_col:
-            changes = df[chg_col].tail(20)
-            nb["net_buy_5d"] = round(float(changes.tail(5).sum()), 2)
-            nb["net_buy_20d"] = round(float(changes.sum()), 2)
-
-        if share_col and len(df) >= 10:
-            recent = df[share_col].tail(10).apply(to_num)
-            if recent.iloc[-1] and recent.iloc[0]:
-                if recent.iloc[-1] > recent.iloc[0] * 1.05:
-                    nb["trend"] = "持续加仓"
-                elif recent.iloc[-1] < recent.iloc[0] * 0.95:
-                    nb["trend"] = "持续减仓"
-                else:
-                    nb["trend"] = "窄幅震荡"
+                # Trend from share count changes
+                shares = [to_num(r.get("HOLD_NUM") or 0) or 0 for r in rows[:10]]
+                if len(shares) >= 2 and shares[0] and shares[-1]:
+                    if shares[0] > shares[-1] * 1.05:
+                        nb["trend"] = "持续加仓"
+                    elif shares[0] < shares[-1] * 0.95:
+                        nb["trend"] = "持续减仓"
+                    else:
+                        nb["trend"] = "窄幅震荡"
+    except Exception:
+        logger.debug("Northbound fetch failed for %s", code)
 
     out["northbound"] = nb
 
 
 # ── 融资融券 ─────────────────────────────────────────────────────────────────
 
-def _fill_margin(out: dict, code: str, ak) -> None:
+def _fill_margin(out: dict, code: str) -> None:
     margin: dict[str, Any] = {"fin_balance": None, "margin_balance": None, "trend": "无数据"}
-    today = date.today().strftime("%Y%m%d")
-    fn = ak.stock_margin_detail_sse if code.startswith(("5", "6", "9")) else ak.stock_margin_detail_szse
-    df = try_ak(fn, date=today)
-    if df is not None:
-        from backend.app.services.fetchers.utils import find_col
-        code_col = find_col(df, ["股票代码", "证券代码"])
-        if code_col:
-            row = df[df[code_col].astype(str).str.strip() == code]
-            if not row.empty:
-                r = row.iloc[0]
-                margin["fin_balance"] = to_num(r.get("融资余额") or r.get("融资资金"))
-                margin["margin_balance"] = to_num(r.get("融券余额") or r.get("融券余量"))
+    try:
+        today_str = date.today().strftime("%Y-%m-%d")
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_MARGIN_DETAIL",
+            "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{code}")(TRADE_DATE=\'{today_str}\')',
+            "pageNumber": "1",
+            "pageSize": "5",
+            "sortTypes": "-1",
+            "sortColumns": "TRADE_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            rows = (resp.get("result") or {}).get("data") or []
+            if rows:
+                r = rows[0]
+                margin["fin_balance"] = to_num(r.get("FIN_BALANCE"))
+                margin["margin_balance"] = to_num(r.get("MARGIN_BALANCE"))
+    except Exception:
+        logger.debug("Margin fetch failed for %s", code)
+
     out["margin"] = margin
 
 
 # ── 大宗交易 ─────────────────────────────────────────────────────────────────
 
-def _fill_block_trades(out: dict, code: str, ak) -> None:
+def _fill_block_trades(out: dict, code: str) -> None:
     year = date.today().year
-    df = try_ak(ak.stock_dzjy_mrtj, start_date=f"{year}0101", end_date=f"{year}1231")
-    if df is not None:
-        from backend.app.services.fetchers.utils import find_col
-        code_col = find_col(df, ["证券代码", "股票代码"])
-        if code_col:
-            rows = df[df[code_col].astype(str).str.strip() == code]
+    try:
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_BLOCK_TRADE",
+            "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{code}")(TRADE_DATE>=\'{year}-01-01\')',
+            "pageNumber": "1",
+            "pageSize": "20",
+            "sortTypes": "-1",
+            "sortColumns": "TRADE_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            rows = (resp.get("result") or {}).get("data") or []
             trades = []
-            for _, r in rows.head(10).iterrows():
+            for r in rows[:10]:
                 trades.append({
-                    "date": str(r.get("成交日期", "")),
-                    "price": to_num(r.get("成交价")),
-                    "volume": to_num(r.get("成交额")),
-                    "premium_pct": to_num(r.get("折溢价比率(%)") or r.get("折溢价比率")),
+                    "date": str(r.get("TRADE_DATE", "")),
+                    "price": to_num(r.get("TRADE_PRICE")),
+                    "volume": to_num(r.get("TRADE_AMT")),
+                    "premium_pct": to_num(r.get("PREMIUM_RATIO")),
                 })
             premiums = [t["premium_pct"] for t in trades if t["premium_pct"] is not None]
             out["block_trades"] = {
@@ -116,25 +146,39 @@ def _fill_block_trades(out: dict, code: str, ak) -> None:
                 "avg_premium_pct": round(sum(premiums) / len(premiums), 2) if premiums else None,
             }
             return
+    except Exception:
+        logger.debug("Block trades fetch failed for %s", code)
+
     out["block_trades"] = {"count_60d": 0, "recent_trades": [], "avg_premium_pct": None}
 
 
 # ── 限售解禁 ─────────────────────────────────────────────────────────────────
 
-def _fill_restricted_shares(out: dict, code: str, ak) -> None:
-    df = try_ak(ak.stock_restricted_release_summary_em, symbol="近一年")
-    if df is not None:
-        from backend.app.services.fetchers.utils import find_col
-        code_col = find_col(df, ["股票代码", "代码"])
-        if code_col:
-            rows = df[df[code_col].astype(str).str.strip() == code]
+def _fill_restricted_shares(out: dict, code: str) -> None:
+    try:
+        resp = _em_get(EM_DATACENTER, params={
+            "reportName": "RPT_RESTRICTED_SHARES",
+            "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{code}")',
+            "pageNumber": "1",
+            "pageSize": "10",
+            "sortTypes": "1",
+            "sortColumns": "RELEASE_DATE",
+            "source": "WEB",
+            "client": "WEB",
+        })
+        if resp and resp.get("success"):
+            rows = (resp.get("result") or {}).get("data") or []
             upcoming = []
-            for _, r in rows.head(5).iterrows():
+            for r in rows[:5]:
                 upcoming.append({
-                    "date": str(r.get("解禁日期", "")),
-                    "shares": to_num(r.get("解禁数量")),
-                    "pct_of_float": to_num(r.get("占总股本比例")),
+                    "date": str(r.get("RELEASE_DATE", "")),
+                    "shares": to_num(r.get("RELEASE_SHARES")),
+                    "pct_of_float": to_num(r.get("RELEASE_RATIO")),
                 })
             out["restricted_shares"] = {"upcoming_count": len(rows), "upcoming_list": upcoming}
             return
+    except Exception:
+        logger.debug("Restricted shares fetch failed for %s", code)
+
     out["restricted_shares"] = {"upcoming_count": 0, "upcoming_list": []}

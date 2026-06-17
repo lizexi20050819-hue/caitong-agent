@@ -1,9 +1,6 @@
 """Dimension 7 · A-share 行业分类与景气度.
 
-Fast path (no loops, no HTTP spam):
-  1. Built-in 43-stock prefix map (instant)
-  2. akshare stock_individual_info_em (5s timeout)
-  3. Industry estimates from built-in knowledge base
+Data sourced from eastmoney push2 APIs (industry info embedded in stock data).
 """
 
 from __future__ import annotations
@@ -11,7 +8,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from backend.app.services.fetchers.utils import normalize_code, safe_fetch, to_num, try_ak
+from backend.app.services.fetchers.utils import (
+    _em_get, EM_PUSH2, EM_PUSH2_HIS, EM_UT, EM_DATACENTER,
+    eastmoney_secid, normalize_code, safe_fetch, to_num,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,47 +68,22 @@ def _fetch(code: str) -> dict:
     # Layer 1: built-in prefix map (instant, covers 43 common stocks)
     industry_name = _PREFIX_MAP.get(code)
 
-    # Layer 2: akshare (5s timeout — won't hang)
+    # Layer 2: eastmoney push2 stock info
     if not industry_name:
-        import akshare as ak
-        df = try_ak(ak.stock_individual_info_em, symbol=code, timeout=5)
-        if df is not None:
-            try:
-                df = df.set_index("item")
-                if "行业" in df.index:
-                    val = str(df.loc["行业", "value"])
-                    if val and val != "—" and val.lower() != "nan":
-                        industry_name = val
-            except Exception:
-                pass
+        industry_name = _em_stock_industry(code)
 
     out["industry_name"] = industry_name or "未知"
 
-    # Fill industry estimates
+    # Fill industry estimates from knowledge base
     if industry_name:
         for key, est in INDUSTRY_ESTIMATES.items():
             if key in industry_name:
                 out.update({f"industry_{k}": v for k, v in est.items()})
                 break
 
-    # Industry PE & rank (only if we have an industry name)
+    # Industry PE & peer ranking from eastmoney
     if industry_name and industry_name != "未知":
-        import akshare as ak
-        df_pe = try_ak(ak.stock_board_industry_cons_em, symbol=industry_name, timeout=8)
-        if df_pe is not None:
-            if "市盈率-动态" in df_pe.columns:
-                pe_vals = df_pe["市盈率-动态"].dropna()
-                if not pe_vals.empty:
-                    out["industry_pe_avg"] = round(float(pe_vals.mean()), 2)
-                    out["industry_pe_median"] = round(float(pe_vals.median()), 2)
-                    out["industry_company_count"] = len(df_pe)
-            if "总市值" in df_pe.columns and "代码" in df_pe.columns:
-                df_pe["总市值"] = df_pe["总市值"].apply(to_num)
-                df_pe = df_pe.sort_values("总市值", ascending=False).reset_index(drop=True)
-                match = df_pe[df_pe["代码"].astype(str).str.strip() == code]
-                if not match.empty:
-                    out["industry_rank_by_mcap"] = int(match.index[0]) + 1
-                    out["industry_rank_pct"] = round(out["industry_rank_by_mcap"] / len(df_pe) * 100, 1)
+        _fill_industry_peers(out, code, industry_name)
 
     out.setdefault("industry_pe_avg", None)
     out.setdefault("industry_pe_median", None)
@@ -116,3 +91,65 @@ def _fetch(code: str) -> dict:
     out.setdefault("industry_company_count", None)
     out["_status"] = "ok"
     return out
+
+
+def _em_stock_industry(code: str) -> str | None:
+    """Get industry name from eastmoney stock info."""
+    try:
+        secid = eastmoney_secid(code)
+        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
+            "secid": secid,
+            "fields": "f100,f127",  # industry code, industry name
+            "ut": EM_UT,
+        })
+        data = (resp or {}).get("data") or {}
+        ind = data.get("f127") or data.get("f100")
+        if ind and str(ind).strip():
+            return str(ind).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _fill_industry_peers(out: dict, code: str, industry_name: str) -> None:
+    """Fetch industry peers from eastmoney clist to compute PE avg and rank."""
+    try:
+        # Use clist API filtered by industry
+        params = {
+            "pn": "1", "pz": "200",
+            "po": "1", "np": "1",
+            "ut": EM_UT,
+            "fltt": "2", "invt": "2",
+            "fid": "f20",  # sort by market cap
+            "fs": f"b:{industry_name}",  # filter by industry plate
+            "fields": "f2,f3,f12,f14,f20,f21",
+        }
+        resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
+        if resp is None:
+            return
+
+        items = (resp.get("data") or {}).get("diff") or []
+        if not items:
+            return
+
+        out["industry_company_count"] = len(items)
+
+        # Compute average PE from available data
+        pe_vals = []
+        mcap_rank = None
+        for idx, item in enumerate(items):
+            item_code = str(item.get("f12", ""))
+            pe = to_num(item.get("f9"))  # PE field in clist
+            if pe and pe > 0:
+                pe_vals.append(pe)
+            if item_code == code:
+                mcap_rank = idx + 1
+
+        if pe_vals:
+            out["industry_pe_avg"] = round(sum(pe_vals) / len(pe_vals), 2)
+            out["industry_pe_median"] = round(sorted(pe_vals)[len(pe_vals) // 2], 2)
+        if mcap_rank:
+            out["industry_rank_by_mcap"] = mcap_rank
+            out["industry_rank_pct"] = round(mcap_rank / len(items) * 100, 1)
+    except Exception:
+        pass
