@@ -245,53 +245,64 @@ def em_kline(
     }
 
     resp = _em_get(f"{EM_PUSH2_HIS}/stock/kline/get", params=params)
-    if resp is None:
-        return _empty_history()
 
-    data = resp.get("data")
-    if data is None:
-        return _empty_history()
+    df = _empty_history()
+    if resp is not None:
+        data = resp.get("data")
+        if data is not None:
+            klines = data.get("klines") or []
+            if klines:
+                rows = [line.split(",") for line in klines]
+                df = pd.DataFrame(rows, columns=[
+                    "Date", "Open", "Close", "High", "Low", "Volume",
+                    "Amount", "Amplitude", "ChangePct", "Change", "Turnover",
+                ])
+                df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+                df = df.dropna(subset=["Date"]).set_index("Date")
+                for col in ["Open", "Close", "High", "Low", "Volume", "Amount",
+                             "Amplitude", "ChangePct", "Change", "Turnover"]:
+                    if col in df:
+                        df[col] = pd.to_numeric(df[col], errors="coerce")
+                df = df.dropna(subset=["Close"]) if "Close" in df else df
 
-    klines = data.get("klines") or []
-    if not klines:
-        return _empty_history()
-
-    rows = [line.split(",") for line in klines]
-    df = pd.DataFrame(rows, columns=[
-        "Date", "Open", "Close", "High", "Low", "Volume",
-        "Amount", "Amplitude", "ChangePct", "Change", "Turnover",
-    ])
-    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-    df = df.dropna(subset=["Date"]).set_index("Date")
-    for col in ["Open", "Close", "High", "Low", "Volume", "Amount",
-                 "Amplitude", "ChangePct", "Change", "Turnover"]:
-        if col in df:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df.dropna(subset=["Close"]) if "Close" in df else df
+    # Fallback to Tencent if eastmoney returned empty
+    if df.empty:
+        df = tx_kline(code, days=days, freq=freq, fqt=fqt)
+    return df
 
 
 def em_realtime(code: str) -> dict:
-    """Eastmoney push2 real-time snapshot (already used by market_data.py).
+    """Eastmoney push2 real-time snapshot + Tencent fallback.
 
     Returns dict with keys: name, price, previous_close, market_cap, pe_ttm, pb.
     """
+    result = {}
+    # Try eastmoney first
     try:
         secid = eastmoney_secid(code)
         fields = "f57,f58,f43,f44,f45,f116,f162,f167"
         params = {"secid": secid, "fields": fields, "ut": EM_UT}
         resp = _em_get(f"{EM_PUSH2}/stock/get", params=params)
         data = (resp or {}).get("data") or {}
-        return {
+        result = {
             "name": data.get("f58", code),
             "price": _em_parse_num(data.get("f43"), divisor=100.0),
             "previous_close": _em_parse_num(data.get("f45"), divisor=100.0),
             "market_cap": to_num(data.get("f116")),
-            # PE and PB are always scaled x100 in eastmoney push2 API
             "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f162"))),
             "pb": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f167"))),
         }
+        # If we got a price, eastmoney worked — return it
+        if result.get("price"):
+            return result
     except Exception:
-        return {}
+        pass
+
+    # Fallback to Tencent
+    tx = tx_realtime(code)
+    if tx and tx.get("price"):
+        return tx
+    return result or tx or {}
 
 
 def _em_parse_num(raw, divisor: float = 1.0) -> float | None:
@@ -483,3 +494,127 @@ def em_datacenter(
 def _empty_history() -> pd.DataFrame:
     return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume",
                                   "Amount", "Amplitude", "ChangePct", "Change", "Turnover"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Tencent finance fallback (when eastmoney push2 is unreachable)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+_TX_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://gu.qq.com/",
+}
+
+
+def _tx_market_prefix(code: str) -> str:
+    """Return Tencent market prefix: sh for Shanghai, sz for Shenzhen."""
+    c = normalize_code(code)
+    return "sh" if c.startswith(("5", "6", "9")) else "sz"
+
+
+def tx_kline(code: str, days: int = 400, freq: str = "d", fqt: int = 1) -> pd.DataFrame:
+    """Fetch K-line from Tencent finance (fallback when eastmoney is blocked).
+
+    Tencent provides qfqday (前复权日线), day (不复权), hfqday (后复权).
+    Each bar: [date, open, close, high, low, volume]
+    """
+    prefix = _tx_market_prefix(code)
+    freq_map = {"d": "day", "w": "week", "m": "month"}
+    freq_str = freq_map.get(freq, "day")
+    # Use qfq (前复权) by default, equivalent to eastmoney fqt=1
+    fq_map = {0: freq_str, 1: f"qfq{freq_str}", 2: f"hfq{freq_str}"}
+    fq_str = fq_map.get(fqt, f"qfq{freq_str}")
+
+    try:
+        resp = requests.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+            params={"param": f"{prefix}{code},{freq_str},,,{days + 30},{fq_str}"},
+            headers=_TX_HEADERS,
+            timeout=15,
+            proxies={"http": None, "https": None},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        stock_key = f"{prefix}{code}"
+        # Tencent always returns bars under freq_str key (day/week/month),
+        # regardless of the fq_type param used in the request
+        bars = (data.get("data", {}).get(stock_key, {}) or {}).get(freq_str, []) or []
+        if not bars:
+            return _empty_history()
+
+        rows = []
+        for bar in bars:
+            if len(bar) < 6:
+                continue
+            rows.append({
+                "Date": bar[0],
+                "Open": float(bar[1]),
+                "Close": float(bar[2]),
+                "High": float(bar[3]),
+                "Low": float(bar[4]),
+                "Volume": float(bar[5]),
+            })
+        if not rows:
+            return _empty_history()
+
+        df = pd.DataFrame(rows)
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+        df = df.dropna(subset=["Date"]).set_index("Date")
+        # Add derived columns for compatibility
+        df["Amount"] = None
+        df["Amplitude"] = (df["High"] - df["Low"]) / df["Close"].shift(1) * 100
+        df["ChangePct"] = df["Close"].pct_change() * 100
+        df["Change"] = df["Close"].diff()
+        df["Turnover"] = None
+        return df.dropna(subset=["Close"])
+    except Exception:
+        logger.debug("Tencent K-line fetch failed for %s", code)
+        return _empty_history()
+
+
+def tx_realtime(code: str) -> dict:
+    """Fetch realtime quote from Tencent finance.
+
+    Returns dict compatible with em_realtime().
+    Tencent quote fields for A-shares (approximate mapping):
+      [0]=market, [1]=name, [2]=code, [3]=price, [4]=prev_close,
+      [5]=open, [6]=volume, [31]=change%, [33]=high, [34]=low,
+      [39]=PE(dynamic), [43]=market_cap(亿), [45]=PB, [51]=PE(TTM)
+    """
+    prefix = _tx_market_prefix(code)
+    try:
+        resp = requests.get(
+            "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
+            params={"code": f"{prefix}{code}"},
+            headers=_TX_HEADERS,
+            timeout=10,
+            proxies={"http": None, "https": None},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        stock_data = data.get("data", {}).get(f"{prefix}{code}", {})
+        qt = stock_data.get("qt", {}) or stock_data
+        fields = qt.get(f"{prefix}{code}", []) if isinstance(qt, dict) else []
+
+        if not fields or len(fields) < 40:
+            return {}
+
+        def _f(i, div=1.0):
+            try:
+                v = float(fields[i])
+                return round(v / div, 4) if div != 1.0 else v
+            except (IndexError, ValueError, TypeError):
+                return None
+
+        return {
+            "name": str(fields[1]) if len(fields) > 1 else code,
+            "price": _f(3),
+            "previous_close": _f(4),
+            # field[44] = 总市值(亿), field[46] = PB, field[52] = PE(TTM)
+            "market_cap": _f(44) * 1e8 if _f(44) else None,
+            "pe_ttm": _f(52),
+            "pb": _f(46),
+        }
+    except Exception:
+        logger.debug("Tencent realtime fetch failed for %s", code)
+        return {}

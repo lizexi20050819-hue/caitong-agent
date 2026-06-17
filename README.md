@@ -23,7 +23,7 @@
 | 2026-06-16 | 流式输出 | 用户发消息后等 30-90s 才有完整回复，期间只显示「思考中…」 | Agent 全流程（Plan → 多轮工具 → Verify → 格式修正）全部完成后一次性返回 JSON，前端无中间进度 | 新增 SSE 流式端点（`/api/chat/{id}/stream`、`/api/chat/stream/continue`），保留原 REST 端点兼容。`llm.py` 新增 `async_stream_llm()` 用 httpx.stream() 调用 DeepSeek；`agent.py` 新增 `_run_chat_loop_stream()` 将 Plan/工具/推理进度以 SSE 事件实时推送，最终结论逐 token 流式输出；`App.vue` 改用 ReadableStream 消费 SSE，增量渲染 Markdown。跳过 Verify + Format enforcement（省 10-20s），靠 System Prompt 保证输出质量 |
 | 2026-06-16 | 追问记忆 | 同一对话里追问同一支股票（如「贵州茅台现在能买吗」），Agent **重新调用 resolve_stock_code → 全量拉数据**，完全忽略上轮已获取的数据 | System Prompt 内部指令冲突：「你必须先调用 resolve_stock_code」（强制）vs「追问优先用已有 tool 结果」（弱建议）。LLM 优先服从强制指令，每次都重新 resolve 触发全量链条。Plan Prompt 也未检查已有数据 | ① System Prompt「确定标的」拆为三种场景：首次分析（resolve）/ 追问同一标的（**禁止 resolve**，直接复用）/ 切换标的（重新 resolve）；追问行改为「**禁止调用工具**」。② Plan Prompt 新增「第一步：检查上下文已有数据」。③ Plan 注入时追加 `⚠️ 上下文已有该标的的代码和工具数据` 提醒。④ `_needs_plan` 阈值 24→80 字符，追问时更激进跳过 Plan |
 | 2026-06-16 | 数据源迁移 | akshare 接口频繁超时、版本升级导致函数名/列名变动；baostock 需登录且仅覆盖 K 线 | akshare 本质是爬东方财富网页再封装，baostock 功能有限。两套依赖增加维护负担 | **全部替换为东方财富 HTTP API 直连**。改动 14 个文件：`utils.py` 新增 `em_kline`/`em_realtime`/`em_datacenter` 等 10 个东方财富 API 封装函数；12 个 fetcher + `market_data.py` + `tools.py` 全部改为直连 push2/datacenter API。删除 `akshare`/`baostock` 依赖。结果：零年费、响应更快、覆盖完整（含实时 ETF 折溢价/IOPV），55 个测试全部通过 |
-| 2026-06-10 | 上下文压缩 | 首诊 4 轮工具拉完后，**第一次追问**就触发压缩；追问「ROE / 股息率具体多少」时数字不准或让 Agent 重复调工具 | ① 保留窗口仅 **3 轮**，典型完整首诊正好 **4 轮**，累计 >3 即压；② 摘要仅 **200 字**，输入节选 **400 字符/条**，财务类 tool JSON（近 2000 字）信息损失大；③ 与 System Prompt「追问优先用已有 tool 结果」冲突 | **方案 B**（`agent.py`）：`MAX_TOOL_ROUNDS_KEPT` **3→5**（首诊 4 轮 + 1 次追问内不压）；`SUMMARY_MAX_CHARS` **200→600**；`TOOL_SNIPPET_CHARS` **400→800**；`MAX_TOOL_SNIPPETS` **8→12**。基准见下文「上下文压缩 → 效果」 |
+| 2026-06-17 | 数据源全面修复 | ① `resolve_stock_code("贵州茅台")` 找不到；② 代码 `600519` 返回 `security_type:unknown`；③ ROE/净利率/毛利率/营收增速/负债率全部为空；④ PE/PB/行情/K线/资金流全挂 | **A. 股票列表分页不足**：东方财富 clist API 无视 `pz=600`，实际每页只返回 100 条，9 页 ×100 = 900 只股票，贵州茅台在第 24 页永远取不到。翻页扩至 60 页，加延时重试防反爬。**B. 财务 API 整体迁移**：数据中心废弃 `RPT_DMSK_FN_MAININDICATOR`（主指标）和 `RPT_DIVIDEND_HISTORY`（分红），改用 `RPT_DMSK_FN_INCOME`（利润表）+ `RPT_DMSK_FN_BALANCE`（资产负债表）按 `REPORT_DATE` 对齐自行计算 ROE/净利率/毛利率/ROIC；分红改用 F10 `BonusFinancing/PageAjax`。**C. K线字段缩减**：push2 K线 API 不再返回 f116(市值)/f162(PE)/f167(PB)，`EM_KLINE_FIELDS2` 从 14 字段减至 11 字段，PE/PB 改为从实时 API 获取。**D. PE/PB 缩放修复**：`_em_parse_num` 阈值 `v>10000` 才除以 divisor，导致 PE=14.25（原始 1425）不被缩放返回 1425。PE/PB 改用 `to_num()/100` 直接换算。**E. 资金流 + 支撑阻力位重写**：原 4 个数据中心 API 全部废弃，每日资金流向改用 push2his `fflow/daykline`（主力/超大单/大单/中单/小单净流入），北向资金/股东人数/限售解禁改用 F10 `ShareHolderResearch/PageAjax`。新增 `get_support_resistance` 工具（均线/布林带/枢轴点/高低点）。**F. push2 域名被封 → 腾讯备用源**：push2.eastmoney.com 被网络层封禁（ConnectionError），`em_kline`/`em_realtime` 新增腾讯财经 API（`web.ifzq.gtimg.cn`）自动降级切换 | 6 个文件：`utils.py`（分页+字段+缩放+腾讯备用）、`fetch_financials.py`（重写）、`fetch_capital_flow.py`（重写+支撑阻力位）、`tools.py`（新增工具+代码查找到实时 API 回退+分红标签修正） |
 
 ---
 ## 架构概览
@@ -290,7 +290,8 @@ data/                     # sessions.db（运行时生成，gitignore）
 | `get_financials` | ROE、利润率、负债率、分红 |
 | `get_valuation` | PE/PB 5 年历史分位 |
 | `get_industry` | 行业分类、景气度 |
-| `get_capital_flow` | 北向资金、大宗交易 |
+| `get_capital_flow` | 资金流向（主力/超大单/大单/中单/小单）、北向资金 |
+| `get_support_resistance` | 支撑位/阻力位（均线、布林带、枢轴点） |
 | `get_research` | 券商研报共识 |
 | `get_lhb_data` | 龙虎榜 |
 | `get_etf_info` | ETF 价、折溢价 |
@@ -404,7 +405,7 @@ curl -s http://127.0.0.1/health
 
 - SQLite 适合单机；多实例需 Redis 等共享存储
 - 主要覆盖 **A 股个股与场内 ETF**
-- 东方财富 API 受网络环境影响
+- 东方财富 API 受网络环境影响（push2 域名被封时自动切换腾讯财经备用源）
 - 长分析可能数分钟，Nginx `proxy_read_timeout` 已设 300s
 
 ## 后续方向
