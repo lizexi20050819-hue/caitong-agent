@@ -996,6 +996,12 @@ async def _run_chat_loop_stream(
 
         # ── Final round: no more tool calls → stream the conclusion ──
         if not response["choices"][0]["message"].get("tool_calls"):
+            # Emit LLM's reasoning before conclusion (even without tools)
+            reasoning = (response["choices"][0]["message"].get("content") or "").strip()
+            if reasoning:
+                thinking.append(f"💭 推理\n{reasoning}")
+                yield _sse_event("reasoning", {"text": reasoning})
+
             full_response = ""
             try:
                 async for chunk in async_stream_llm(messages, tools=None):
