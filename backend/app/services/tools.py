@@ -21,6 +21,7 @@ from backend.app.services.fetchers import (
     fetch_research,
     fetch_valuation,
 )
+from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
 from backend.app.services.llm import get_async_http, load_config
 from backend.app.services.market_data import fetch_market_data
 
@@ -454,17 +455,44 @@ def get_industry(ticker: str) -> dict[str, Any]:
 
 @tool
 def get_capital_flow(ticker: str) -> dict[str, Any]:
-    """获取资金面数据。返回北向资金持股比例、趋势、大宗交易、限售解禁。"""
+    """获取资金面数据。返回每日资金流向（主力/超大单/大单/中单/小单）、北向资金、大宗交易、限售解禁。"""
     cf = fetch_capital_flow(ticker)
     nb = cf.get("northbound", {})
     bt = cf.get("block_trades", {})
     rs = cf.get("restricted_shares", {})
+    df = cf.get("daily_flow", {})
     return {
+        "主力净流入_5日(万)": df.get("主力净流入_5日(万)"),
+        "主力净流入_20日(万)": df.get("主力净流入_20日(万)"),
+        "超大单净流入_5日(万)": df.get("超大单净流入_5日(万)"),
+        "大单净流入_5日(万)": df.get("大单净流入_5日(万)"),
+        "中单净流入_5日(万)": df.get("中单净流入_5日(万)"),
+        "小单净流入_5日(万)": df.get("小单净流入_5日(万)"),
+        "资金趋势": df.get("近期趋势"),
+        "近5日明细": df.get("每日明细"),
         "北向持股比例(%)": nb.get("hold_pct"),
-        "北向趋势": nb.get("trend"),
-        "北向持股市值": nb.get("hold_mcap"),
-        "近60日大宗交易笔数": bt.get("count_60d"),
-        "待解禁批次": rs.get("upcoming_count"),
+        "北向持股数": nb.get("hold_num"),
+        "股东人数": nb.get("shareholder_count"),
+        "限售股占比(%)": rs.get("limited_shares_pct"),
+    }
+
+
+@tool
+def get_support_resistance(ticker: str) -> dict[str, Any]:
+    """获取支撑位和阻力位。基于K线数据计算均线、布林带、枢轴点、近期高低点。
+
+    用于判断买卖时机：价格接近支撑位考虑买入，接近阻力位考虑卖出。
+
+    Args:
+        ticker: 6位A股代码
+    """
+    sr = compute_support_resistance(ticker)
+    return {
+        "最新价": sr.get("最新价"),
+        "支撑位": sr.get("支撑位"),
+        "阻力位": sr.get("阻力位"),
+        "均线": sr.get("均线"),
+        "布林带": sr.get("布林带"),
     }
 
 
@@ -631,6 +659,7 @@ ALL_TOOLS = [
     get_valuation,
     get_industry,
     get_capital_flow,
+    get_support_resistance,
     get_research,
     get_lhb_data,
     role_play_investor,
@@ -738,7 +767,19 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_capital_flow",
-            "description": "获取北向资金持股比例和趋势、大宗交易、限售解禁",
+            "description": "获取每日资金流向（主力/超大单/大单/中单/小单净流入）、北向资金持股、限售解禁。用于判断资金面和主力动向。",
+            "parameters": {
+                "type": "object",
+                "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
+                "required": ["ticker"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_support_resistance",
+            "description": "获取支撑位和阻力位。基于K线计算均线(MA5/10/20/60/120/250)、布林带、枢轴点、近期高低点。用于判断买卖时机：价格接近支撑位考虑买入，接近阻力位考虑卖出。",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
@@ -804,6 +845,7 @@ TOOL_MAP: dict[str, Any] = {
     "get_valuation": get_valuation,
     "get_industry": get_industry,
     "get_capital_flow": get_capital_flow,
+    "get_support_resistance": get_support_resistance,
     "get_research": get_research,
     "get_lhb_data": get_lhb_data,
     "role_play_investor": role_play_investor,
