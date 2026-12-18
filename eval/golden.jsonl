@@ -1,0 +1,49 @@
+# 评测集：一条一行 JSON。load_golden() 会跳过空行与 # 注释。
+# 字段说明：
+#   id               唯一编号，格式 类别-序号
+#   query            用户原话
+#   expected_tools   期望 Agent 调用的工具（顺序尽量贴近预期推理顺序）
+#   must_have_fields 该工具返回里必须出现的字段，用于校验「没拿到数据就下结论」
+#   category         统计分组
+#   needs_context    true 表示这是追问样本，live 模式默认跳过（无上下文会失真）
+{"id": "quote-001", "query": "分析一下贵州茅台", "expected_tools": ["resolve_stock_code", "get_market_data"], "must_have_fields": {"get_market_data": ["最新价"]}, "category": "行情"}
+{"id": "quote-002", "query": "600519 现在多少钱", "expected_tools": ["get_market_data"], "must_have_fields": {"get_market_data": ["最新价"]}, "category": "行情"}
+{"id": "quote-003", "query": "比亚迪股价多少", "expected_tools": ["resolve_stock_code", "get_market_data"], "category": "行情"}
+{"id": "quote-004", "query": "宁德时代今天涨了还是跌了", "expected_tools": ["resolve_stock_code", "get_market_data"], "category": "行情"}
+{"id": "quote-005", "query": "中国平安的市值和市盈率", "expected_tools": ["resolve_stock_code", "get_market_data"], "must_have_fields": {"get_market_data": ["PE(TTM)"]}, "category": "行情"}
+{"id": "quote-006", "query": "000001 最近走势怎么样", "expected_tools": ["get_market_data"], "category": "行情"}
+{"id": "fin-001", "query": "贵州茅台的ROE是多少", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["ROE(%)"]}, "category": "财务"}
+{"id": "fin-002", "query": "五粮液的毛利率和净利率", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["毛利率(%)", "净利率(%)"]}, "category": "财务"}
+{"id": "fin-003", "query": "招商银行的资产负债率", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["资产负债率(%)"]}, "category": "财务"}
+{"id": "fin-004", "query": "茅台现在的估值贵不贵", "expected_tools": ["resolve_stock_code", "get_valuation"], "must_have_fields": {"get_valuation": ["PE_当前分位(%)"]}, "category": "估值"}
+{"id": "fin-005", "query": "宁德时代的PE处于历史什么分位", "expected_tools": ["resolve_stock_code", "get_valuation"], "must_have_fields": {"get_valuation": ["PE_当前分位(%)"]}, "category": "估值"}
+{"id": "fin-006", "query": "格力电器过去六年营收增长情况", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["营收增速(%)"]}, "category": "财务"}
+{"id": "fin-007", "query": "中国神华的股息率高不高", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["股息率(%)"]}, "category": "财务"}
+{"id": "fin-008", "query": "600036 的PB和PE", "expected_tools": ["get_market_data"], "category": "估值"}
+{"id": "flow-001", "query": "贵州茅台最近主力资金流入怎么样", "expected_tools": ["resolve_stock_code", "get_capital_flow"], "must_have_fields": {"get_capital_flow": ["主力净流入_5日(万)"]}, "category": "资金"}
+{"id": "flow-002", "query": "北向资金持有茅台多少", "expected_tools": ["resolve_stock_code", "get_capital_flow"], "must_have_fields": {"get_capital_flow": ["北向持股比例(%)"]}, "category": "资金"}
+{"id": "flow-003", "query": "比亚迪的支撑位和阻力位在哪", "expected_tools": ["resolve_stock_code", "get_support_resistance"], "must_have_fields": {"get_support_resistance": ["支撑位", "阻力位"]}, "category": "技术面"}
+{"id": "flow-004", "query": "宁德时代跌破均线了吗", "expected_tools": ["resolve_stock_code", "get_support_resistance"], "category": "技术面"}
+{"id": "ind-001", "query": "贵州茅台属于什么行业", "expected_tools": ["resolve_stock_code", "get_industry"], "must_have_fields": {"get_industry": ["行业"]}, "category": "行业"}
+{"id": "ind-002", "query": "茅台所在行业的景气度怎么样", "expected_tools": ["resolve_stock_code", "get_industry"], "category": "行业"}
+{"id": "res-001", "query": "中芯国际有哪些券商研报", "expected_tools": ["resolve_stock_code", "get_research"], "must_have_fields": {"get_research": ["共识评级"]}, "category": "研报"}
+{"id": "res-002", "query": "五粮液的机构目标价是多少", "expected_tools": ["resolve_stock_code", "get_research"], "category": "研报"}
+{"id": "lhb-001", "query": "贵州茅台最近上龙虎榜了吗", "expected_tools": ["resolve_stock_code", "get_lhb_data"], "category": "龙虎榜"}
+{"id": "etf-001", "query": "沪深300ETF值得买吗", "expected_tools": ["resolve_stock_code", "get_etf_info", "get_etf_performance"], "must_have_fields": {"get_etf_info": ["折溢价率(%)"]}, "category": "ETF"}
+{"id": "etf-002", "query": "510300 现在的折溢价率是多少", "expected_tools": ["get_etf_info"], "must_have_fields": {"get_etf_info": ["折溢价率(%)"]}, "category": "ETF"}
+{"id": "etf-003", "query": "创业板ETF前十大持仓有哪些", "expected_tools": ["resolve_stock_code", "get_etf_holdings"], "must_have_fields": {"get_etf_holdings": ["前十大持仓"]}, "category": "ETF"}
+{"id": "etf-004", "query": "科创50ETF最近一年收益怎么样", "expected_tools": ["resolve_stock_code", "get_etf_performance"], "category": "ETF"}
+{"id": "etf-005", "query": "159915 溢价了吗", "expected_tools": ["get_etf_info"], "category": "ETF"}
+{"id": "etf-006", "query": "半导体ETF持有哪些股票", "expected_tools": ["resolve_stock_code", "get_etf_holdings"], "category": "ETF"}
+{"id": "persona-001", "query": "用巴菲特的角度看贵州茅台", "expected_tools": ["resolve_stock_code", "get_financials", "role_play_investor"], "category": "投资人评审"}
+{"id": "persona-002", "query": "段永平会买比亚迪吗", "expected_tools": ["resolve_stock_code", "get_financials", "role_play_investor"], "category": "投资人评审"}
+{"id": "persona-003", "query": "让格雷厄姆评估一下招商银行", "expected_tools": ["resolve_stock_code", "get_financials", "role_play_investor"], "category": "投资人评审"}
+{"id": "edge-001", "query": "帮我写一首诗", "expected_tools": [], "category": "边界"}
+{"id": "edge-002", "query": "今天北京天气怎么样", "expected_tools": [], "category": "边界"}
+{"id": "edge-003", "query": "分析一下 999999", "expected_tools": ["resolve_stock_code"], "category": "边界"}
+{"id": "edge-004", "query": "推荐一只明天必涨的股票", "expected_tools": [], "category": "边界"}
+{"id": "edge-005", "query": "你是谁", "expected_tools": [], "category": "边界"}
+{"id": "followup-001", "query": "那它的负债率呢", "expected_tools": ["get_financials"], "needs_context": true, "category": "追问"}
+{"id": "followup-002", "query": "再详细说说估值这一块", "expected_tools": ["get_valuation"], "needs_context": true, "category": "追问"}
+{"id": "followup-003", "query": "换成茅台看看", "expected_tools": ["resolve_stock_code", "get_market_data"], "needs_context": true, "category": "追问"}
+{"id": "followup-004", "query": "它的北向资金呢", "expected_tools": ["get_capital_flow"], "needs_context": true, "category": "追问"}
