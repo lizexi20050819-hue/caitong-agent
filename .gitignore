@@ -69,7 +69,10 @@ htmlcov/
 # =============================================================================
 # 本项目：SQLite 会话库
 # =============================================================================
-data/
+# 只忽略运行时产物；提示词是核心资产，必须进仓库
+data/*
+!data/prompts/
+!data/prompts/**
 
 # =============================================================================
 # 本项目：运行时数据缓存
@@ -109,3 +112,16 @@ Desktop.ini
 # Node（若将来有前端构建）
 # =============================================================================
 node_modules/
+
+# 评测报告（本地生成）
+eval/report.json
+eval/report_*.json
+eval/spotcheck.json
+eval/run*.log
+
+# Local caches and temporary runs
+/_scratch/
+/data-gym-cache/
+/pytest-of-*/
+/requirements/wheels/
+/.workbuddy/

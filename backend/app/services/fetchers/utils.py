@@ -10,10 +10,13 @@ import logging
 import os
 import time
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
+
+from backend.app.services.fetchers.cache import CACHE, breaker_for, make_key
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,7 @@ _FINANCIAL_DOMAINS = (
     "sinaimg.cn,"
     "cninfo.com.cn,"
     "hexun.com,"
+    "gtimg.cn,"
 )
 
 
@@ -168,38 +172,138 @@ def find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def _em_get(url: str, params: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
-    """GET an eastmoney API, return parsed JSON data or None on failure."""
-    try:
-        r = requests.get(
-            url,
-            params=params or {},
-            headers=_HEADERS,
-            timeout=timeout,
-            proxies={"http": None, "https": None},
-        )
-        r.raise_for_status()
-        return r.json()
-    except Exception:
-        logger.debug("eastmoney request failed: %s", url[:120])
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Resilient HTTP layer
+#
+#  Every upstream call funnels through _request_json(), which gives us three
+#  things for free at the single point where it matters:
+#    1. TTL cache keyed by (host, path, params) — identical requests dedupe;
+#    2. exponential-backoff retry for transient errors (timeouts are NOT retried:
+#       retrying a blocked domain just doubles the wait);
+#    3. a per-host circuit breaker so a blocked host fails in microseconds
+#       instead of costing a full socket timeout on every tool call.
+#
+#  Breakers are per-host on purpose: push2.eastmoney.com can be blocked while
+#  datacenter.eastmoney.com is perfectly reachable, and one shared "eastmoney"
+#  breaker would wrongly take down the healthy host.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# TTL policy (seconds) chosen by endpoint semantics rather than per-callsite,
+# so all 12 fetchers inherit sensible freshness without being touched.
+_TTL_REALTIME = 10        # quote snapshot: stale within seconds
+_TTL_KLINE = 300          # daily bars / flow series: 5 min is plenty
+_TTL_FINANCIAL = 3600     # quarterly reports: only change 4x a year
+_TTL_UNIVERSE = 21600     # stock / fund name universe: 6 h
+_TTL_DEFAULT = 60
+
+
+def ttl_for_url(url: str) -> float:
+    """Pick a cache TTL from the endpoint URL."""
+    u = url.lower()
+    if "kline" in u or "moneyflow" in u or "fflow" in u or "fqkline" in u:
+        return _TTL_KLINE
+    if "datacenter" in u or "pageajax" in u or "f10" in u:
+        return _TTL_FINANCIAL
+    if "market_center" in u or "gethqnode" in u:
+        return _TTL_UNIVERSE
+    if "/stock/get" in u or "minute/query" in u or "quote" in u:
+        return _TTL_REALTIME
+    return _TTL_DEFAULT
+
+
+def _source_of(url: str) -> str:
+    """Circuit-breaker key — one breaker per upstream host."""
+    return urlparse(url).netloc or "unknown"
+
+
+def _request_json(
+    method: str,
+    url: str,
+    *,
+    params: dict | None = None,
+    json_body: dict | None = None,
+    headers: dict | None = None,
+    timeout: int = _TIMEOUT,
+    ttl: float | None = None,
+    require_status_200: bool = False,
+) -> Any:
+    """Cached + retried + breaker-guarded request. Returns parsed JSON or None.
+
+    Never raises: fetchers treat ``None`` as "this source is unavailable" and fall
+    through to the next source.
+    """
+    source = _source_of(url)
+    ttl = ttl_for_url(url) if ttl is None else ttl
+    key = ("http", source, method, url, make_key(params or {}, json_body or {}))
+
+    hit, cached = CACHE.get(key)
+    if hit:
+        return cached
+
+    breaker = breaker_for(source)
+    if not breaker.allow():
+        logger.debug("circuit open for %s — skipped %s", source, url[:100])
         return None
+
+    def _once() -> Any:
+        if method == "POST":
+            resp = requests.post(
+                url,
+                json=json_body or {},
+                headers=headers or _HEADERS,
+                timeout=timeout,
+                proxies={"http": None, "https": None},
+            )
+        else:
+            resp = requests.get(
+                url,
+                params=params or {},
+                headers=headers or _HEADERS,
+                timeout=timeout,
+                proxies={"http": None, "https": None},
+            )
+        if require_status_200:
+            if resp.status_code != 200:
+                raise requests.HTTPError(f"HTTP {resp.status_code}")
+        else:
+            resp.raise_for_status()
+        return resp.json()
+
+    data: Any = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            data = _once()
+            last_exc = None
+            break
+        except Exception as exc:  # noqa: BLE001 - upstream error shapes vary
+            last_exc = exc
+            # A timeout means the host is unreachable: retrying only doubles the
+            # wait. Retry once for everything else (5xx, malformed body, reset).
+            if isinstance(exc, (requests.Timeout, requests.ConnectionError)) or attempt == 1:
+                break
+            time.sleep(0.3)
+
+    if last_exc is not None:
+        breaker.record_failure()
+        logger.debug("%s failed (%s): %s", source, type(last_exc).__name__, url[:100])
+        return None
+
+    breaker.record_success()
+    if data is not None:
+        CACHE.set(key, data, ttl)
+    return data
+
+
+def _em_get(url: str, params: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
+    """GET an eastmoney API → parsed JSON, or None when the source is down."""
+    return _request_json("GET", url, params=params, timeout=timeout)
 
 
 def _em_post(url: str, json_data: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
-    """POST to an eastmoney API, return parsed JSON data or None on failure."""
-    try:
-        r = requests.post(
-            url,
-            json=json_data or {},
-            headers=_HEADERS,
-            timeout=timeout,
-            proxies={"http": None, "https": None},
-        )
-        r.raise_for_status()
-        return r.json()
-    except Exception:
-        logger.debug("eastmoney POST failed: %s", url[:120])
-        return None
+    """POST to an eastmoney API → parsed JSON, or None when the source is down."""
+    return _request_json("POST", url, json_body=json_data, timeout=timeout)
+
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -333,14 +437,15 @@ def em_stock_name(code: str) -> str | None:
     # Fallback to Tencent
     prefix = _tx_market_prefix(code)
     try:
-        resp = requests.get(
+        data = _request_json(
+            "GET",
             "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
             params={"code": f"{prefix}{code}"},
             headers=_TX_HEADERS,
             timeout=10,
-            proxies={"http": None, "https": None},
         )
-        data = resp.json()
+        if data is None:
+            return None
         fields = (data.get("data", {}).get(f"{prefix}{code}", {}) or {}).get("qt", {}).get(f"{prefix}{code}", [])
         if fields and len(fields) > 1:
             name = str(fields[1])
@@ -352,77 +457,76 @@ def em_stock_name(code: str) -> str | None:
     return None
 
 
+# ── Sina backup source (push2/push2his are network-blocked in some networks) ──
+
+_SINA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://finance.sina.com.cn/",
+}
+_SINA_BASE = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php"
+
+
+def _sina_get_json(url: str, params: dict) -> Any:
+    """GET a Sina json_v2 endpoint, return parsed JSON or None. Never raises.
+
+    Sina signals failure with a non-200 status rather than an exception, so we
+    ask the resilient layer to treat any non-200 as a miss (and thus a retry).
+    """
+    return _request_json(
+        "GET", url, params=params, headers=_SINA_HEADERS, require_status_200=True
+    )
+
+
+
+def sina_market_prefix(code: str) -> str:
+    """Sina market prefix: sh / sz / bj."""
+    c = normalize_code(code)
+    if c.startswith(("92", "43", "83", "87", "88")):
+        return "bj"
+    if c.startswith(("5", "6", "9")):
+        return "sh"
+    return "sz"
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Eastmoney stock / fund list (replaces akshare stock_info_a_code_name etc.)
+#  Primary source is now Sina Market_Center — push2 clist is network-blocked.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 _stock_list_cache: dict[str, str] | None = None
 _fund_list_cache: list[dict] | None = None
 
 
-def em_stock_map() -> dict[str, str]:
-    """5000+ A-share name → code mapping (cached in memory)."""
-    global _stock_list_cache
-    if _stock_list_cache is not None:
-        return _stock_list_cache
-
+def sina_stock_map() -> dict[str, str]:
+    """5000+ A-share name → code from Sina Market_Center (capped at 100/page)."""
     result: dict[str, str] = {}
-    try:
-        # API caps pz at 100 regardless of requested size — we need ~56 pages
-        # for 5533 stocks. Fetch 60 to be safe, with a short delay to avoid
-        # triggering eastmoney anti-scraping rate limits.
-        total_count = None
-        for page in range(1, 61):
-            params = {
-                "pn": str(page), "pz": "100",
-                "po": "1", "np": "1",
-                "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                "fltt": "2", "invt": "2",
-                "fid": "f3",
-                "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
-                "fields": "f12,f14",
-            }
-            # Retry up to 2 times on failure (rate limiting, transient errors)
-            resp = None
-            for attempt in range(2):
-                resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
-                if resp is not None:
-                    break
-                time.sleep(0.5)
-            if resp is None:
-                logger.debug("Stock list page %d failed after retries, stopping", page)
-                break
-            data = resp.get("data") or {}
-            if total_count is None:
-                total_count = data.get("total", 0)
-            items = data.get("diff") or []
-            if not items:
-                break
-            for item in items:
-                name = str(item.get("f14", "")).strip()
-                code = str(item.get("f12", "")).strip()
-                if name and code:
-                    result[name] = code
-            # Stop if we've fetched all known stocks
-            if total_count and len(result) >= total_count:
-                break
-            # Small delay between pages to avoid rate limiting
-            if page > 1:
-                time.sleep(0.1)
-    except Exception:
-        logger.warning("Failed to load stock list from eastmoney")
-        _stock_list_cache = {}
-        return _stock_list_cache
-
-    # If eastmoney push2 returned too few entries, try local file cache
-    if len(result) < 1000:
-        local = _local_stock_map()
-        if local:
-            # Merge: local as base, API results take precedence
-            result = {**local, **result}
-
-    _stock_list_cache = result
+    for page in range(1, 70):
+        data = _sina_get_json(f"{_SINA_BASE}/Market_Center.getHQNodeData", {
+            "page": str(page), "num": "100",
+            "sort": "symbol", "asc": "1", "node": "hs_a",
+        })
+        if not isinstance(data, list) or not data:
+            logger.debug("Stock list page %d empty, stopping", page)
+            break
+        for item in data:
+            name = str(item.get("name", "")).strip()
+            code = str(item.get("code", "")).strip()
+            if name and code:
+                result[name] = code
+        if len(data) < 100:
+            break
+        if page > 1:
+            time.sleep(0.1)
     return result
+
+
+def _local_cache_path(filename: str) -> str:
+    """Path to data/<filename> (project root, sibling of backend/)."""
+    import os as _os
+    return _os.path.join(
+        _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))),
+        "data", filename,
+    )
 
 
 def _local_stock_map() -> dict[str, str]:
@@ -430,7 +534,7 @@ def _local_stock_map() -> dict[str, str]:
     import json as _json
     import os as _os
     try:
-        path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))), "data", "stock_list.json")
+        path = _local_cache_path("stock_list.json")
         if _os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return _json.load(f)
@@ -439,63 +543,106 @@ def _local_stock_map() -> dict[str, str]:
     return {}
 
 
-def em_fund_map() -> dict[str, list[dict]]:
-    """Fund name → [{code, name, type}] mapping from eastmoney (cached)."""
-    global _fund_list_cache
-    if _fund_list_cache is not None:
-        fund_map: dict[str, list[dict]] = {}
-        for item in _fund_list_cache:
-            name = item["name"]
-            fund_map.setdefault(name, []).append(item)
-        return fund_map
-
-    items: list[dict] = []
+def _write_local_stock_map(mapping: dict[str, str]) -> None:
+    """Write fetched stock map to data/stock_list.json (best-effort)."""
+    import json as _json
     try:
-        # Eastmoney fund list API — pz capped at 100, need ~16 pages for ~1500 funds
-        total_count = None
-        for page in range(1, 21):
-            params = {
-                "pn": str(page), "pz": "100",
-                "po": "1", "np": "1",
-                "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                "fltt": "2", "invt": "2",
-                "fid": "f3",
-                "fs": "b:MK0021,b:MK0022,b:MK0023,b:MK0024",  # ETF, LOF, etc.
-                "fields": "f12,f14,f3",  # code, name, type
-            }
-            resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
-            if resp is None:
-                break
-            data = resp.get("data") or {}
-            if total_count is None:
-                total_count = data.get("total", 0)
-            data_items = data.get("diff") or []
-            if not data_items:
-                break
-            for item in data_items:
-                code = str(item.get("f12", "")).strip()
-                name = str(item.get("f14", "")).strip()
-                ftype = str(item.get("f3", "")).strip()
-                if code and name:
-                    items.append({"code": code, "name": name, "type": ftype})
-            if total_count and len(items) >= total_count:
-                break
-    except Exception:
-        logger.warning("Failed to load fund list from eastmoney")
+        with open(_local_cache_path("stock_list.json"), "w", encoding="utf-8") as f:
+            _json.dump(mapping, f, ensure_ascii=False)
+        logger.info("Wrote %d stocks to data/stock_list.json", len(mapping))
+    except Exception as exc:
+        logger.debug("Failed to write stock cache: %s", exc)
 
-    _fund_list_cache = items
+
+def em_stock_map() -> dict[str, str]:
+    """5000+ A-share name → code mapping (cached in memory).
+
+    Source: Sina Market_Center (push2.eastmoney.com clist is network-blocked
+    in some environments). Falls back to data/stock_list.json; a successful
+    live fetch refreshes that offline cache.
+    """
+    global _stock_list_cache
+    if _stock_list_cache is not None:
+        return _stock_list_cache
+
+    result = sina_stock_map()
+    if len(result) < 1000:
+        # Sina unavailable (or heavily truncated) — merge local cache under it
+        result = {**_local_stock_map(), **result}
+        logger.warning("Stock list from sina incomplete (%d), merged local cache", len(result))
+    else:
+        _write_local_stock_map(result)
+
+    _stock_list_cache = result
+    return result
+
+
+def _fund_map_from_items(items: list[dict]) -> dict[str, list[dict]]:
+    """name → [{code, name, type}] grouped from flat item list."""
     fund_map: dict[str, list[dict]] = {}
     for item in items:
-        name = item["name"]
-        fund_map.setdefault(name, []).append(item)
-
-    # Fallback to local file if push2 returned too few results
-    if len(fund_map) < 100:
-        local = _local_fund_map()
-        if local:
-            fund_map = {**local, **fund_map}
-
+        fund_map.setdefault(item["name"], []).append(item)
     return fund_map
+
+
+def sina_fund_map() -> list[dict]:
+    """ETF/LOF list [{code, name, type}] from Sina etf_hq_fund node."""
+    items: list[dict] = []
+    for page in range(1, 30):
+        data = _sina_get_json(f"{_SINA_BASE}/Market_Center.getHQNodeData", {
+            "page": str(page), "num": "100",
+            "sort": "symbol", "asc": "1", "node": "etf_hq_fund",
+        })
+        if not isinstance(data, list) or not data:
+            break
+        for item in data:
+            code = str(item.get("code", "")).strip()
+            name = str(item.get("name", "")).strip()
+            if code and name:
+                # Sina has no type field; classify by exchange prefix
+                ftype = "ETF" if code.startswith(("15", "51", "56", "58")) else "LOF"
+                items.append({"code": code, "name": name, "type": ftype})
+        if len(data) < 100:
+            break
+        if page > 1:
+            time.sleep(0.1)
+    return items
+
+
+def _write_local_fund_items(items: list[dict]) -> None:
+    """Write fund name→list map to data/fund_list.json (best-effort)."""
+    import json as _json
+    try:
+        with open(_local_cache_path("fund_list.json"), "w", encoding="utf-8") as f:
+            _json.dump(_fund_map_from_items(items), f, ensure_ascii=False)
+        logger.info("Wrote %d funds to data/fund_list.json", len(items))
+    except Exception as exc:
+        logger.debug("Failed to write fund cache: %s", exc)
+
+
+def em_fund_map() -> dict[str, list[dict]]:
+    """Fund name → [{code, name, type}] mapping (cached).
+
+    Source: Sina etf_hq_fund (push2 clist is network-blocked in some
+    environments). Falls back to data/fund_list.json; a successful live
+    fetch refreshes that offline cache.
+    """
+    global _fund_list_cache
+    if _fund_list_cache is not None:
+        return _fund_map_from_items(_fund_list_cache)
+
+    items = sina_fund_map()
+    if len(items) < 100:
+        # Sina unavailable (or heavily truncated) — merge local cache under it
+        fund_map = _local_fund_map()
+        for item in items:
+            fund_map.setdefault(item["name"], []).append(item)
+        logger.warning("Fund list from sina incomplete (%d), merged local cache", len(items))
+        return fund_map
+
+    _write_local_fund_items(items)
+    _fund_list_cache = items
+    return _fund_map_from_items(items)
 
 
 def _local_fund_map() -> dict[str, list[dict]]:
@@ -503,7 +650,7 @@ def _local_fund_map() -> dict[str, list[dict]]:
     import json as _json
     import os as _os
     try:
-        path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))))), "data", "fund_list.json")
+        path = _local_cache_path("fund_list.json")
         if _os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return _json.load(f)
@@ -592,15 +739,15 @@ def tx_kline(code: str, days: int = 400, freq: str = "d", fqt: int = 1) -> pd.Da
     fq_str = fq_map.get(fqt, f"qfq{freq_str}")
 
     try:
-        resp = requests.get(
+        data = _request_json(
+            "GET",
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
             params={"param": f"{prefix}{code},{freq_str},,,{days + 30},{fq_str}"},
             headers=_TX_HEADERS,
             timeout=15,
-            proxies={"http": None, "https": None},
         )
-        resp.raise_for_status()
-        data = resp.json()
+        if data is None:
+            return _empty_history()
         stock_key = f"{prefix}{code}"
         # Tencent always returns bars under freq_str key (day/week/month),
         # regardless of the fq_type param used in the request
@@ -649,15 +796,15 @@ def tx_realtime(code: str) -> dict:
     """
     prefix = _tx_market_prefix(code)
     try:
-        resp = requests.get(
+        data = _request_json(
+            "GET",
             "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
             params={"code": f"{prefix}{code}"},
             headers=_TX_HEADERS,
             timeout=10,
-            proxies={"http": None, "https": None},
         )
-        resp.raise_for_status()
-        data = resp.json()
+        if data is None:
+            return {}
         stock_data = data.get("data", {}).get(f"{prefix}{code}", {})
         qt = stock_data.get("qt", {}) or stock_data
         fields = qt.get(f"{prefix}{code}", []) if isinstance(qt, dict) else []

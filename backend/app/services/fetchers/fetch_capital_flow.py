@@ -1,19 +1,17 @@
 """Dimension 12 · A-share 资金流向 + 北向 + 大宗 + 解禁.
 
-Data sourced from eastmoney push2 / F10 HTTP APIs.
+资金流向 sourced from Sina MoneyFlow (push2his fflow is network-blocked
+in some environments); 北向/解禁 from eastmoney F10 HTTP APIs.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import date, timedelta
 from typing import Any
 
-import pandas as pd
-
 from backend.app.services.fetchers.utils import (
-    _em_get, EM_PUSH2_HIS, EM_UT, EM_PUSH2,
-    eastmoney_secid, normalize_code, safe_fetch, to_num,
+    _em_get, _sina_get_json, sina_market_prefix,
+    normalize_code, safe_fetch, to_num,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,11 +36,38 @@ def _fetch(code: str) -> dict:
 
 # ── 每日资金流向（主力/超大单/大单/中单/小单）──────────────────────────────
 
-def _fill_daily_flow(out: dict, code: str) -> None:
-    """Daily capital flow from push2his fflow daykline API.
+_SINA_MONEY_FLOW = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb"
 
-    Fields: date, 主力净流入, 小单净流入, 中单净流入, 大单净流入, 超大单净流入
-    Values in 元.
+
+def _parse_sina_flow_rows(rows: list[dict]) -> list[dict]:
+    """Parse Sina MoneyFlow rows (元, ascending) → 万-unit records.
+
+    Sina fields: opendate, r0_net(超大单) r1_net(大单) r2_net(中单) r3_net(小单),
+    netamount. 主力净流入 = 超大单 + 大单 (same definition as eastmoney).
+    """
+    def _wan(row: dict, key: str) -> float:
+        n = to_num(row.get(key))
+        return round(n / 1e4, 2) if n is not None else 0.0
+
+    records = []
+    for row in rows:
+        super_net = _wan(row, "r0_net")
+        large_net = _wan(row, "r1_net")
+        records.append({
+            "日期": str(row.get("opendate", "")),
+            "主力净流入(万)": round(super_net + large_net, 2),
+            "小单净流入(万)": _wan(row, "r3_net"),
+            "中单净流入(万)": _wan(row, "r2_net"),
+            "大单净流入(万)": large_net,
+            "超大单净流入(万)": super_net,
+        })
+    return records
+
+
+def _fill_daily_flow(out: dict, code: str) -> None:
+    """Daily capital flow from Sina MoneyFlow API.
+
+    Output: 主力/超大/大/中/小单净流入 5日 & 20日汇总 (万), 近期趋势, 每日明细.
     """
     flow: dict[str, Any] = {
         "主力净流入_5日": None, "主力净流入_20日": None,
@@ -52,40 +77,15 @@ def _fill_daily_flow(out: dict, code: str) -> None:
         "每日明细": [],
     }
     try:
-        secid = eastmoney_secid(code)
-        resp = _em_get(f"{EM_PUSH2_HIS}/stock/fflow/daykline/get", params={
-            "secid": secid,
-            "fields1": "f1,f2,f3",
-            "fields2": "f51,f52,f53,f54,f55,f56",
-            "lmt": "30",
-            "ut": EM_UT,
+        # API pages from oldest; num=5000 returns full history in one request
+        data = _sina_get_json(_SINA_MONEY_FLOW, {
+            "daima": f"{sina_market_prefix(code)}{code}", "page": "1", "num": "5000",
         })
-        if resp is None:
+        if not isinstance(data, list) or not data:
             out["daily_flow"] = flow
             return
 
-        data = resp.get("data")
-        if data is None:
-            out["daily_flow"] = flow
-            return
-
-        klines = data.get("klines") or []
-        if not klines:
-            out["daily_flow"] = flow
-            return
-
-        rows = [line.split(",") for line in klines]
-        # Parse: date, main_net, small_net, mid_net, large_net, super_large_net
-        records = []
-        for r in rows:
-            records.append({
-                "日期": r[0],
-                "主力净流入(万)": round(float(r[1]) / 1e4, 2) if len(r) > 1 else 0,
-                "小单净流入(万)": round(float(r[2]) / 1e4, 2) if len(r) > 2 else 0,
-                "中单净流入(万)": round(float(r[3]) / 1e4, 2) if len(r) > 3 else 0,
-                "大单净流入(万)": round(float(r[4]) / 1e4, 2) if len(r) > 4 else 0,
-                "超大单净流入(万)": round(float(r[5]) / 1e4, 2) if len(r) > 5 else 0,
-            })
+        records = _parse_sina_flow_rows(data[-25:])
 
         # 5-day and 20-day aggregates
         main_5d = sum(r["主力净流入(万)"] for r in records[-5:])
