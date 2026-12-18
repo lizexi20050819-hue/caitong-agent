@@ -23,7 +23,7 @@ from backend.app.services.fetchers import (
 )
 from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
 from backend.app.services.fetchers.utils import em_stock_name
-from backend.app.services.llm import get_async_http, load_config
+from backend.app.services.llm import get_async_http, load_config, model_options
 from backend.app.services.market_data import fetch_market_data
 
 # Cache for stock + fund name → code mapping (loaded once each)
@@ -600,7 +600,7 @@ async def role_play_investor(investor_name: str, stock_data: str) -> dict[str, A
 
     url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
-        "model": config["model"],
+        **model_options(config),
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},

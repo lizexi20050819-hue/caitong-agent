@@ -72,7 +72,7 @@ def test_chat_delete(client, temp_db):
 # ── 以下测试 mock 了 agent 层，visitor_id 不影响 ──────────────────────────
 
 
-@patch("backend.app.main.begin_chat")
+@patch("backend.app.services.agent.begin_chat")
 def test_chat_begin_mocked(mock_begin, client, temp_db):
     mock_begin.return_value = {
         "conversation_id": "begin01",
@@ -86,7 +86,7 @@ def test_chat_begin_mocked(mock_begin, client, temp_db):
     assert body["status"] == "pending"
 
 
-@patch("backend.app.main.run_chat")
+@patch("backend.app.services.agent.run_chat")
 def test_chat_run_mocked(mock_run, client, temp_db):
     mock_run.return_value = {
         "conversation_id": "begin01",
@@ -95,12 +95,13 @@ def test_chat_run_mocked(mock_run, client, temp_db):
         "tools_used": ["get_market_data"],
         "status": "ready",
     }
+    session_store.save_session("begin01", [], TEST_VISITOR)
     resp = client.post("/api/chat/begin01/run")
     assert resp.status_code == 200
     assert resp.json()["response"] == "测试回复"
 
 
-@patch("backend.app.main.start_chat")
+@patch("backend.app.services.agent.run_chat")
 def test_chat_start_mocked(mock_start, client, temp_db):
     mock_start.return_value = {
         "conversation_id": "mock1234",
@@ -116,7 +117,7 @@ def test_chat_start_mocked(mock_start, client, temp_db):
     assert body["tools_used"] == ["get_market_data"]
 
 
-@patch("backend.app.main.analyze")
+@patch("backend.app.services.agent.analyze")
 def test_analyze_mocked(mock_analyze, client):
     mock_analyze.return_value = {
         "conclusion": "茅台估值偏高",
@@ -128,7 +129,7 @@ def test_analyze_mocked(mock_analyze, client):
     assert resp.json()["response"] == "茅台估值偏高"
 
 
-@patch("backend.app.main.continue_chat")
+@patch("backend.app.services.agent.continue_chat")
 def test_chat_continue_mocked(mock_continue, client, temp_db):
     mock_continue.return_value = {
         "conversation_id": "mock1234",
@@ -136,6 +137,7 @@ def test_chat_continue_mocked(mock_continue, client, temp_db):
         "thinking": [],
         "tools_used": [],
     }
+    session_store.save_session("mock1234", [], TEST_VISITOR)
     resp = client.post(
         "/api/chat/continue",
         json={"conversation_id": "mock1234", "message": "北向呢？"},

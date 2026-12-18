@@ -13,17 +13,20 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from backend.app.services.llm import async_stream_llm, get_async_http, get_sync_http, load_config
+from backend.app.services import observability
+from backend.app.services.llm import async_stream_llm, get_async_http, get_sync_http, load_config, model_options
 from backend.app.services.session_store import (
     async_delete_session,
     async_list_sessions,
     async_load_session,
     async_save_session,
     async_ui_messages,
+    stored_status,
     session_status,
 )
 from backend.app.services.tools import TOOL_MAP, TOOL_SCHEMAS
@@ -240,21 +243,36 @@ def _call_llm(messages: list[dict], tools: list[dict] | None = None) -> dict:
         raise RuntimeError("未配置 LLM API Key")
 
     url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    payload: dict[str, Any] = {
-        "model": config["model"], "messages": messages,
+    body: dict[str, Any] = {
+        **model_options(config), "messages": messages,
         "temperature": 0.3, "max_tokens": 4096,
     }
     if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
 
-    resp = get_sync_http().post(
-        url,
-        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
-        json=payload,
+    started = time.perf_counter()
+    try:
+        resp = get_sync_http().post(
+            url,
+            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+            json=body,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception:
+        observability.METRICS.record_llm_call(
+            (time.perf_counter() - started) * 1000, ok=False
+        )
+        raise
+    prompt_tokens, completion_tokens = observability.usage_from_response(payload)
+    observability.METRICS.record_llm_call(
+        (time.perf_counter() - started) * 1000,
+        prompt_tokens,
+        completion_tokens,
+        ok=True,
     )
-    resp.raise_for_status()
-    return resp.json()
+    return payload
 
 
 async def _call_llm_async(messages: list[dict], tools: list[dict] | None = None) -> dict:
@@ -264,21 +282,36 @@ async def _call_llm_async(messages: list[dict], tools: list[dict] | None = None)
         raise RuntimeError("未配置 LLM API Key")
 
     url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    payload: dict[str, Any] = {
-        "model": config["model"], "messages": messages,
+    body: dict[str, Any] = {
+        **model_options(config), "messages": messages,
         "temperature": 0.3, "max_tokens": 4096,
     }
     if tools:
-        payload["tools"] = tools
-        payload["tool_choice"] = "auto"
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
 
-    resp = await get_async_http().post(
-        url,
-        headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
-        json=payload,
+    started = time.perf_counter()
+    try:
+        resp = await get_async_http().post(
+            url,
+            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
+            json=body,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    except Exception:
+        observability.METRICS.record_llm_call(
+            (time.perf_counter() - started) * 1000, ok=False
+        )
+        raise
+    prompt_tokens, completion_tokens = observability.usage_from_response(payload)
+    observability.METRICS.record_llm_call(
+        (time.perf_counter() - started) * 1000,
+        prompt_tokens,
+        completion_tokens,
+        ok=True,
     )
-    resp.raise_for_status()
-    return resp.json()
+    return payload
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -580,6 +613,23 @@ def _truncate_tool_result(result: Any, max_chars: int = TOOL_RESULT_MAX_CHARS) -
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _tool_call_key(tc: dict) -> str:
+    """Identity of a tool call — same tool + same arguments ⇒ same result.
+
+    The LLM occasionally re-issues an identical call inside one reasoning round
+    (observed in evaluation: resolve_stock_code twice, get_etf_holdings three
+    times).  Such repeats are pure waste: same upstream request, same tokens,
+    same latency.  This key lets us execute once and replay the result.
+    """
+    fn = tc.get("function") or {}
+    raw_args = fn.get("arguments") or "{}"
+    try:
+        args = json.loads(raw_args)
+    except (json.JSONDecodeError, TypeError):
+        args = raw_args
+    return f"{fn.get('name')}|{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+
+
 def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], list[str]]:
     """Execute tool calls from LLM response (sync — used by tests).
 
@@ -602,22 +652,41 @@ def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], lis
         "tool_calls": msg["tool_calls"],
     })
 
+    done: dict[str, str] = {}
+
     for tc in msg["tool_calls"]:
         name = tc["function"]["name"]
         args = json.loads(tc["function"]["arguments"])
-        tools_used.append(name)
 
+        key = _tool_call_key(tc)
+        if key in done:
+            observability.METRICS.record_tool_dedup(name)
+            thinking.append(f"♻️ {name}（本轮重复调用，复用结果）")
+            messages.append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": done[key]}
+            )
+            continue
+
+        tools_used.append(name)
         fn = TOOL_MAP.get(name)
+        ok = True
+        started = time.perf_counter()
         try:
             if fn and hasattr(fn, 'invoke'):
                 result = fn.invoke(args)
             elif fn:
                 result = fn(**args)
             else:
+                ok = False
                 result = {"error": f"未知工具: {name}"}
             result_str = _truncate_tool_result(result)
         except Exception as exc:
+            ok = False
             result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
+        observability.METRICS.record_tool_call(
+            name, (time.perf_counter() - started) * 1000, ok=ok
+        )
+        done[key] = result_str
 
         thinking.append(f"🔧 {name}\n{result_str[:200]}...")
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
@@ -625,12 +694,23 @@ def _execute_tools(response: dict, messages: list[dict]) -> tuple[list[str], lis
     return thinking, tools_used
 
 
-async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[list[str], list[str]]:
+async def _execute_tools_async(
+    response: dict,
+    messages: list[dict],
+    memo: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
     """Execute tool calls from LLM response concurrently.
 
     Tools within the same round have no data dependencies — they all draw from
     the same LLM reasoning step.  We fire them in parallel via asyncio.gather
     so the round completes at the speed of the slowest tool, not the sum.
+
+    ``memo`` is shared across every round of one user turn.  Evaluation showed
+    the model re-calling ``resolve_stock_code`` with identical arguments in a
+    later round, which burns a whole extra LLM round-trip for data it already
+    has.  Passing the same memo through the loop lets us replay the result
+    instead of re-executing.  It is intentionally scoped to one turn: a follow-up
+    question starts a fresh memo, so quotes are never stale across turns.
     """
     thinking: list[str] = []
     tools_used: list[str] = []
@@ -654,6 +734,8 @@ async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[li
         name = tc["function"]["name"]
         args = json.loads(tc["function"]["arguments"])
         fn = TOOL_MAP.get(name)
+        ok = True
+        started = time.perf_counter()
         try:
             if fn and hasattr(fn, 'ainvoke'):
                 result = await fn.ainvoke(args)
@@ -662,14 +744,32 @@ async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[li
             elif fn:
                 result = await asyncio.to_thread(fn, **args)
             else:
+                ok = False
                 result = {"error": f"未知工具: {name}"}
             result_str = _truncate_tool_result(result)
         except Exception as exc:
+            ok = False
             result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
+        observability.METRICS.record_tool_call(
+            name, (time.perf_counter() - started) * 1000, ok=ok
+        )
         return tc, name, result_str
 
+    calls = msg["tool_calls"]
+    keys = [_tool_call_key(tc) for tc in calls]
+    resolved: dict[str, str] = memo if memo is not None else {}
+
+    # Only execute calls we have never run in this turn — the rest are replayed.
+    pending: list[dict] = []
+    pending_keys: set[str] = set()
+    for tc, key in zip(calls, keys):
+        if key in resolved or key in pending_keys:
+            continue
+        pending_keys.add(key)
+        pending.append(tc)
+
     gathered = await asyncio.gather(
-        *[_invoke_one(tc) for tc in msg["tool_calls"]],
+        *[_invoke_one(tc) for tc in pending],
         return_exceptions=True,
     )
 
@@ -677,9 +777,23 @@ async def _execute_tools_async(response: dict, messages: list[dict]) -> tuple[li
         if isinstance(item, BaseException):
             logger.warning("Tool invocation crashed: %s", item)
             continue
-        tc, name, result_str = item
-        tools_used.append(name)
-        thinking.append(f"🔧 {name}\n{result_str[:200]}...")
+        tc, _name, result_str = item
+        resolved[_tool_call_key(tc)] = result_str
+
+    emitted: set[str] = set()
+    for tc, key in zip(calls, keys):
+        name = tc["function"]["name"]
+        result_str = resolved.get(key)
+        if result_str is None:
+            result_str = json.dumps({"error": "工具执行异常"}, ensure_ascii=False)
+        # ``key not in pending_keys`` means the result came from an earlier round.
+        if key not in pending_keys or key in emitted:
+            observability.METRICS.record_tool_dedup(name)
+            thinking.append(f"♻️ {name}（数据已获取，复用结果，省一次调用）")
+        else:
+            emitted.add(key)
+            tools_used.append(name)
+            thinking.append(f"🔧 {name}\n{result_str[:200]}...")
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
 
     return thinking, tools_used
@@ -724,6 +838,7 @@ async def analyze(user_message: str) -> dict[str, Any]:
         plan_steps, plan_hint = await _create_plan(messages)
         thinking.extend(plan_steps)
 
+    turn_memo: dict[str, str] = {}
     for round_i in range(6):
         llm_messages = messages
         if plan_hint and round_i == 0:
@@ -732,7 +847,7 @@ async def analyze(user_message: str) -> dict[str, Any]:
                 hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
             llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
-        new_thinking, new_tools = await _execute_tools_async(response, messages)
+        new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
 
@@ -766,18 +881,20 @@ async def _run_chat_loop(
     thinking: list[str] = []
     tools_used: list[str] = []
 
+    history = list(messages)
     messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    original_length = len(messages)
     if compacted:
         thinking.append(
             f"📦 上下文压缩：已将早期对话数据提炼为摘要，保留最近 {MAX_TOOL_ROUNDS_KEPT} 轮完整结果"
         )
-        await async_save_session(conv_id, messages, visitor_id)
 
     plan_hint = ""
     if _needs_plan(messages):
         plan_steps, plan_hint = await _create_plan(messages)
         thinking.extend(plan_steps)
 
+    turn_memo: dict[str, str] = {}
     for round_i in range(max_rounds):
         llm_messages = messages
         if plan_hint and round_i == 0:
@@ -786,7 +903,7 @@ async def _run_chat_loop(
                 hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
             llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
-        new_thinking, new_tools = await _execute_tools_async(response, messages)
+        new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
 
@@ -798,7 +915,7 @@ async def _run_chat_loop(
                 thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
             response["choices"][0]["message"]["content"] = verified
             _append_assistant_reply(response, messages)
-            await async_save_session(conv_id, messages, visitor_id)
+            await async_save_session(conv_id, history + messages[original_length:], visitor_id)
             return {
                 "conversation_id": conv_id,
                 "response": verified,
@@ -807,8 +924,7 @@ async def _run_chat_loop(
                 "status": "ready",
             }
 
-    messages.append({"role": "user", "content": force_final_prompt})
-    final = await _call_llm_async(messages)
+    final = await _call_llm_async(messages + [{"role": "user", "content": force_final_prompt}])
     draft = final["choices"][0]["message"].get("content", "")
     verified = await _verify_conclusion(messages, draft)
     verified = await _enforce_output_format(messages, verified)
@@ -816,7 +932,7 @@ async def _run_chat_loop(
         thinking.append("🔍 自检：已审查数据支撑、一致性、评分依据")
     final["choices"][0]["message"]["content"] = verified
     _append_assistant_reply(final, messages)
-    await async_save_session(conv_id, messages, visitor_id)
+    await async_save_session(conv_id, history + messages[original_length:], visitor_id)
     return {
         "conversation_id": conv_id,
         "response": verified,
@@ -828,7 +944,7 @@ async def _run_chat_loop(
 
 async def begin_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
     """创建新对话并立即落库（仅 system + user），供前端立刻显示在历史中。"""
-    conv_id = str(uuid.uuid4())[:8]
+    conv_id = uuid.uuid4().hex
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_message},
@@ -891,7 +1007,7 @@ async def continue_chat(conv_id: str, user_message: str, visitor_id: str = "") -
 
 
 async def list_chats(visitor_id: str = "") -> list[dict]:
-    """List all conversations for a visitor (from SQLite)."""
+    """List all conversations for a visitor."""
     return await async_list_sessions(visitor_id)
 
 
@@ -916,7 +1032,7 @@ async def get_chat_history(conv_id: str, visitor_id: str = "") -> dict[str, Any]
     return {
         "conversation_id": conv_id,
         "preview": preview,
-        "status": session_status(raw),
+        "status": await asyncio.to_thread(stored_status, conv_id, visitor_id) or session_status(raw),
         "messages": ui,
     }
 
@@ -941,16 +1057,18 @@ async def _run_chat_loop_stream(
 ):
     """Async generator: run the agent loop, yielding SSE event dicts.
 
-    Same logic as ``_run_chat_loop`` but:
+    Reuse the draft for streaming verification:
     * yields ``plan`` / ``reasoning`` / ``tool_result`` / ``delta`` / ``done`` events
     * streams the **final** LLM conclusion token-by-token
-    * skips Verify + Format enforcement (latency vs quality trade-off)
+    * done contains the authoritative formatted answer
     """
     thinking: list[str] = []
     tools_used: list[str] = []
 
     # ── Compaction ──
+    history = list(messages)
     messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    original_length = len(messages)
     if compacted:
         msg = (
             f"📦 上下文压缩：已将早期对话数据提炼为摘要，"
@@ -958,7 +1076,6 @@ async def _run_chat_loop_stream(
         )
         thinking.append(msg)
         yield _sse_event("compacted", {"message": msg})
-        await async_save_session(conv_id, messages, visitor_id)
 
     # ── Plan ──
     plan_hint = ""
@@ -969,6 +1086,7 @@ async def _run_chat_loop_stream(
             yield _sse_event("plan", {"step": step})
 
     # ── Tool execution loop (non-streaming LLM for reliable tool_call JSON) ──
+    turn_memo: dict[str, str] = {}
     for round_i in range(max_rounds):
         llm_messages = messages
         if plan_hint and round_i == 0:
@@ -978,7 +1096,7 @@ async def _run_chat_loop_stream(
             llm_messages = messages + [{"role": "user", "content": hint}]
 
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
-        new_thinking, new_tools = await _execute_tools_async(response, messages)
+        new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
 
@@ -994,69 +1112,48 @@ async def _run_chat_loop_stream(
                     "preview": step[newline + 1:][:300] if newline < len(step) else "",
                 })
 
-        # ── Final round: no more tool calls → stream the conclusion ──
-        if not response["choices"][0]["message"].get("tool_calls"):
-            # Emit LLM's reasoning before conclusion (even without tools)
-            reasoning = (response["choices"][0]["message"].get("content") or "").strip()
-            if reasoning:
-                thinking.append(f"💭 推理\n{reasoning}")
-                yield _sse_event("reasoning", {"text": reasoning})
+        reply = response["choices"][0]
+        if not reply["message"].get("tool_calls"):
+            if reply.get("finish_reason") not in (None, "stop"):
+                raise RuntimeError("Incomplete draft")
+            draft = (reply["message"].get("content") or "").strip()
+            break
+    else:
+        final = await _call_llm_async(messages + [{"role": "user", "content": force_final_prompt}])
+        draft = (final["choices"][0]["message"].get("content") or "").strip()
 
-            full_response = ""
-            try:
-                async for chunk in async_stream_llm(messages, tools=None):
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                    token = delta.get("content", "")
-                    if token:
-                        full_response += token
-                        yield _sse_event("delta", {"text": token})
-            except Exception:
-                logger.exception("Streaming final response failed, using non-streaming fallback")
-                fallback = response["choices"][0]["message"].get("content", "") or ""
-                if fallback and not full_response:
-                    full_response = fallback
-                    # Simulate streaming by chunking
-                    chunk_size = 20
-                    for i in range(0, len(full_response), chunk_size):
-                        yield _sse_event("delta", {"text": full_response[i:i + chunk_size]})
-
-            # Persist
-            messages.append({"role": "assistant", "content": full_response})
-            await async_save_session(conv_id, messages, visitor_id)
-
-            yield _sse_event("done", {
-                "conversation_id": conv_id,
-                "response": full_response,
-                "thinking": thinking,
-                "tools_used": tools_used,
-                "status": "ready",
-            })
-            return
-
-    # ── Max rounds exhausted → force final answer via streaming ──
-    messages.append({"role": "user", "content": force_final_prompt})
-    full_response = ""
-    try:
-        async for chunk in async_stream_llm(messages, tools=None):
-            delta = chunk.get("choices", [{}])[0].get("delta", {})
-            token = delta.get("content", "")
-            if token:
-                full_response += token
-                yield _sse_event("delta", {"text": token})
-    except Exception:
-        logger.exception("Streaming forced-final failed")
-        if not full_response:
-            full_response = "分析超时，请简化问题后重试。"
-
-    messages.append({"role": "assistant", "content": full_response})
-    await async_save_session(conv_id, messages, visitor_id)
-
+    if not draft:
+        raise RuntimeError("Empty draft")
+    verification = messages + [
+        {"role": "assistant", "content": draft},
+        {"role": "user", "content": _VERIFY_INSTRUCTION},
+    ]
+    parts = []
+    stopped = False
+    async for chunk in async_stream_llm(verification, tools=None):
+        choices = chunk.get("choices")
+        if not choices and chunk.get("usage"):
+            continue
+        if not choices:
+            raise RuntimeError("Invalid completion event")
+        choice = choices[0]
+        reason = choice.get("finish_reason")
+        if reason not in (None, "stop"):
+            raise RuntimeError("Truncated completion")
+        stopped |= reason == "stop"
+        token = (choice.get("delta") or {}).get("content")
+        if token:
+            parts.append(token)
+            yield _sse_event("delta", {"text": token})
+    text = "".join(parts).strip()
+    if not text or not stopped:
+        raise RuntimeError("Incomplete completion")
+    answer = await _enforce_output_format(messages, text)
+    messages.append({"role": "assistant", "content": answer})
+    await async_save_session(conv_id, history + messages[original_length:], visitor_id)
     yield _sse_event("done", {
-        "conversation_id": conv_id,
-        "response": full_response,
-        "thinking": thinking,
-        "tools_used": tools_used,
-        "status": "ready",
+        "conversation_id": conv_id, "response": answer,
+        "thinking": thinking, "tools_used": tools_used, "status": "ready",
     })
 
 

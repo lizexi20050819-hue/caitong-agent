@@ -24,7 +24,7 @@ class MarketSnapshot(BaseModel):
 # ── Agent API ───────────────────────────────────────────────────────────────
 
 class AgentRequest(BaseModel):
-    message: str = Field(..., description="用户输入，Agent 自动从中提取股票代码")
+    message: str = Field(..., min_length=1, max_length=4000, pattern=r"\S", description="用户输入，Agent 自动从中提取股票代码")
 
 
 class AgentResponse(BaseModel):
@@ -34,8 +34,8 @@ class AgentResponse(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    conversation_id: str = Field(..., description="对话 ID，从 /api/chat/start 返回")
-    message: str = Field(..., description="追问内容")
+    conversation_id: str = Field(..., min_length=1, max_length=128, description="对话 ID，从 /api/chat/start 返回")
+    message: str = Field(..., min_length=1, max_length=4000, pattern=r"\S", description="追问内容")
 
 
 class ChatResponse(BaseModel):

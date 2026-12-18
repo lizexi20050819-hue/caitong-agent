@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
+from backend.app.services import observability
 from typing import Any, AsyncGenerator
 
 from dotenv import load_dotenv
@@ -31,8 +33,9 @@ def load_config() -> dict[str, str] | None:
         if not key:
             return None
         return {
+            "provider": "deepseek",
             "api_key": key,
-            "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+            "model": os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",
             "base_url": os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
         }
 
@@ -44,6 +47,14 @@ def load_config() -> dict[str, str] | None:
         "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         "base_url": os.getenv("OPENAI_BASE_URL"),
     }
+
+
+def model_options(config: dict[str, str]) -> dict[str, Any]:
+    """Keep tool history compatible with the agent's non-thinking message format."""
+    options: dict[str, Any] = {"model": config["model"]}
+    if config["model"] == "deepseek-flash" and config.get("provider") == "deepseek":
+        options["thinking"] = {"type": "disabled"}
+    return options
 
 
 def get_async_http() -> httpx.AsyncClient:
@@ -72,7 +83,7 @@ async def async_stream_llm(
     ``chunk["choices"][0]["delta"].get("content", "")`` for text, or
     ``chunk["choices"][0]["delta"].get("tool_calls")`` for function calls.
 
-    The generator finishes when the API sends ``[DONE]`` or the stream ends.
+    The generator finishes when the API sends ``[DONE]`` and fails on premature EOF.
     """
     config = load_config()
     if config is None:
@@ -80,7 +91,7 @@ async def async_stream_llm(
 
     url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
-        "model": config["model"],
+        **model_options(config),
         "messages": messages,
         "temperature": 0.3,
         "max_tokens": 4096,
@@ -92,6 +103,9 @@ async def async_stream_llm(
         payload["tool_choice"] = "auto"
 
     client = get_async_http()
+    started = time.perf_counter()
+    usage = (0, 0)
+    complete = False
     try:
         async with client.stream(
             "POST",
@@ -108,15 +122,14 @@ async def async_stream_llm(
                     continue
                 data_str = line[6:]
                 if data_str.strip() == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                    yield chunk
-                except json.JSONDecodeError:
-                    logger.debug("Skipping non-JSON SSE line: %s", data_str[:80])
-                    continue
-    except httpx.HTTPStatusError:
-        raise
-    except Exception:
-        logger.exception("Streaming LLM call failed")
-        raise
+                    complete = True
+                    return
+                chunk = json.loads(data_str)
+                if chunk.get("usage"):
+                    usage = observability.usage_from_response(chunk)
+                yield chunk
+            raise RuntimeError("Model stream ended before DONE")
+    finally:
+        observability.METRICS.record_llm_call(
+            (time.perf_counter() - started) * 1000, *usage, ok=complete
+        )

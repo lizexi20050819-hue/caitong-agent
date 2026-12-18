@@ -82,7 +82,10 @@ def test_execute_tools_omits_final_reply_from_thinking():
     assert tools_used == []
 
 
-def test_execute_tools_keeps_preface_before_tool_calls():
+def test_execute_tools_keeps_preface_before_tool_calls(monkeypatch):
+    from backend.app.services.agent import TOOL_MAP
+    from unittest.mock import Mock
+    monkeypatch.setitem(TOOL_MAP, "resolve_stock_code", Mock(**{"invoke.return_value": {"code": "600519"}}))
     messages: list[dict] = [{"role": "user", "content": "分析茅台"}]
     response = {
         "choices": [{
