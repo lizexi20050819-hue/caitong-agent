@@ -21,3 +21,13 @@ frontend-vue/dist
 README.md
 pytest.ini
 skill/
+_scratch/
+.workbuddy/
+.idea/
+*.docx
+work_xlsx/
+humanizer-main/
+pytest-of-kongd/
+data-gym-cache/
+.env.*
+*.db*

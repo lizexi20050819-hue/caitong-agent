@@ -1,12 +1,5 @@
-fastapi
+-r requirements/backend.txt
 uvicorn[standard]
 streamlit
-requests
-python-dotenv
-pydantic
-pandas
-numpy
-httpx
-langchain-core
 pytest
 tiktoken

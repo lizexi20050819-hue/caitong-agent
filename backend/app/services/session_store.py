@@ -1,112 +1,91 @@
-"""SQLite-backed chat session store — survives backend restarts, scoped by visitor cookie.
-
-Concurrency-safe for multi-user deployments:
-  - WAL mode (concurrent reads + writes)
-  - write lock serializes INSERT/UPDATE/DELETE
-  - async wrappers use asyncio.to_thread so DB I/O never blocks the event loop
-"""
-
-from __future__ import annotations
-
+"""Conversation metadata and ordered messages, shared by SQLite and PostgreSQL."""
 import asyncio
 import json
-import os
-import sqlite3
-import threading
 import time
-from pathlib import Path
 from typing import Any
 
-# project_root/backend/app/services/session_store.py -> parents[3]
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_DEFAULT_DB = _PROJECT_ROOT / "data" / "sessions.db"
+import sqlalchemy as sa
 
-_write_lock = threading.Lock()
+from backend.app.db import Conversation, LegacyImport, Message, Run, engine, session
 
 
-def _db_path() -> Path:
-    raw = os.getenv("SESSION_DB_PATH", "").strip()
-    return Path(raw) if raw else _DEFAULT_DB
+def init_db():
+    engine()
 
 
-def _connect() -> sqlite3.Connection:
-    path = _db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db() -> None:
-    with _connect() as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chat_sessions (
-                conversation_id TEXT PRIMARY KEY,
-                messages_json TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            )
-            """
-        )
-        # Migration: add visitor_id column for cookie-based isolation
-        try:
-            conn.execute(
-                "ALTER TABLE chat_sessions ADD COLUMN visitor_id TEXT NOT NULL DEFAULT ''"
-            )
-        except sqlite3.OperationalError:
-            pass  # column already exists
-        conn.commit()
-
-
-def save_session(
-    conversation_id: str, messages: list[dict[str, Any]], visitor_id: str = ""
-) -> None:
-    init_db()
-    now = time.time()
-    payload = json.dumps(messages, ensure_ascii=False)
-    with _write_lock:
-        with _connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO chat_sessions
-                    (conversation_id, messages_json, created_at, updated_at, visitor_id)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(conversation_id) DO UPDATE SET
-                    messages_json = excluded.messages_json,
-                    updated_at = excluded.updated_at,
-                    visitor_id = excluded.visitor_id
-                """,
-                (conversation_id, payload, now, now, visitor_id),
-            )
-            conn.commit()
-
-
-def load_session(
-    conversation_id: str, visitor_id: str = ""
-) -> list[dict[str, Any]] | None:
-    init_db()
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT messages_json FROM chat_sessions WHERE conversation_id = ? AND visitor_id = ?",
-            (conversation_id, visitor_id),
-        ).fetchone()
+def _store(db, cid, messages, owner, created, updated, row=None):
+    preview = next((str(m["content"])[:50] for m in messages
+                    if m.get("role") == "user" and m.get("content")), "")
     if row is None:
-        return None
-    return json.loads(row["messages_json"])
+        row = Conversation(id=cid, owner=owner, created=created, preview=preview)
+        db.add(row)
+    elif row.owner != owner:
+        raise PermissionError("Conversation owner mismatch")
+    row.updated = updated
+    row.status = session_status(messages)
+    db.flush()
+    # Context compaction can replace a suffix. Leave the common prefix untouched.
+    pos = 0
+    for old in db.scalars(sa.select(Message.payload).where(
+            Message.conversation_id == cid).order_by(Message.position)):
+        if pos >= len(messages) or old != messages[pos]:
+            db.execute(sa.delete(Message).where(Message.conversation_id == cid, Message.position >= pos))
+            break
+        pos += 1
+    db.add_all(Message(conversation_id=cid, position=i, payload=m)
+               for i, m in enumerate(messages[pos:], pos))
 
 
-def delete_session(conversation_id: str, visitor_id: str = "") -> bool:
-    init_db()
-    with _write_lock:
-        with _connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM chat_sessions WHERE conversation_id = ? AND visitor_id = ?",
-                (conversation_id, visitor_id),
-            )
-            conn.commit()
-            return cur.rowcount > 0
+def import_legacy(db, source):
+    """Atomic, repeatable import. Never restore previously deleted conversations."""
+    count = 0
+    for r in source.exec_driver_sql("SELECT * FROM chat_sessions").mappings():
+        cid = r["conversation_id"]
+        if db.get(LegacyImport, cid):
+            continue
+        if db.get(Conversation, cid):
+            raise ValueError(f"Conflicting conversation {cid}")
+        messages = json.loads(r["messages_json"])
+        if not isinstance(messages, list) or not all(isinstance(m, dict) and "role" in m for m in messages):
+            raise ValueError(f"Invalid messages in {cid}")
+        # Legacy visitors never share the account namespace.
+        owner = r.get("visitor_id") or ""
+        if owner.startswith("user:"):
+            raise ValueError("Reserved legacy visitor prefix")
+        _store(db, cid, messages, owner, r["created_at"], r["updated_at"])
+        db.add(LegacyImport(id=cid))
+        count += 1
+    return count
+
+
+def save_session(conversation_id, messages, visitor_id=""):
+    with session() as db, db.begin():
+        row = db.get(Conversation, conversation_id, with_for_update=True)
+        now = time.time()
+        _store(db, conversation_id, messages, visitor_id, now, now, row)
+
+
+def load_session(conversation_id, visitor_id=""):
+    with session() as db:
+        row = db.get(Conversation, conversation_id)
+        if row is None or row.owner != visitor_id:
+            return None
+        return list(db.scalars(sa.select(Message.payload).where(
+            Message.conversation_id == conversation_id).order_by(Message.position)))
+
+
+def stored_status(cid, owner):
+    with session() as db:
+        return db.scalar(sa.select(Conversation.status).where(
+            Conversation.id == cid, Conversation.owner == owner))
+
+
+def delete_session(conversation_id, visitor_id=""):
+    with session() as db, db.begin():
+        return bool(db.execute(sa.delete(Conversation).where(
+            Conversation.id == conversation_id, Conversation.owner == visitor_id,
+            ~sa.exists().where(Run.conversation_id == conversation_id, Run.status == "running")
+        )).rowcount)
 
 
 def session_status(messages: list[dict[str, Any]]) -> str:
@@ -149,46 +128,13 @@ def ui_messages(
     return ui
 
 
-def list_sessions(visitor_id: str = "") -> list[dict[str, str]]:
-    init_db()
-    with _connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT conversation_id, messages_json, updated_at
-            FROM chat_sessions
-            WHERE visitor_id = ?
-            ORDER BY updated_at DESC
-            """,
-            (visitor_id,),
-        ).fetchall()
-    result: list[dict[str, str]] = []
-    for row in rows:
-        preview = ""
-        status = "ready"
-        try:
-            msgs = json.loads(row["messages_json"])
-            status = session_status(msgs)
-            for m in msgs:
-                if m.get("role") == "user" and m.get("content"):
-                    preview = str(m["content"])[:50]
-                    break
-        except (json.JSONDecodeError, TypeError):
-            preview = ""
-        if status == "pending":
-            preview = f"{preview}（生成中…）" if preview else "（生成中…）"
-        result.append(
-            {
-                "conversation_id": row["conversation_id"],
-                "preview": preview,
-                "status": status,
-            }
-        )
-    return result
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  Async wrappers — use asyncio.to_thread so DB I/O doesn't block the loop
-# ═══════════════════════════════════════════════════════════════════════════
+def list_sessions(visitor_id=""):
+    with session() as db:
+        rows = db.scalars(sa.select(Conversation).where(
+            Conversation.owner == visitor_id).order_by(Conversation.updated.desc()))
+        return [{"conversation_id": row.id, "status": row.status,
+                 "preview": row.preview + ("（生成中…）" if row.status == "pending" else "（未完成）" if row.status == "failed" else "")}
+                for row in rows]
 
 
 async def async_init_db() -> None:

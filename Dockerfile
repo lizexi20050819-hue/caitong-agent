@@ -5,11 +5,18 @@ FROM python:3.11-slim-bookworm
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    -i https://pypi.tuna.tsinghua.edu.cn/simple
+# Reuse an optional local wheel cache without copying it into the runtime image.
+RUN --mount=type=bind,source=requirements,target=/deps \
+    --mount=type=cache,target=/root/.cache/pip \
+    if [ -d /deps/wheels ]; then \
+        pip install --no-index --find-links=/deps/wheels -r /deps/backend.txt; \
+    else \
+        pip install --timeout 90 --retries 5 -r /deps/backend.txt -i https://pypi.tuna.tsinghua.edu.cn/simple; \
+    fi && pip check
 
-COPY . .
+COPY backend/ ./backend/
+COPY alembic.ini ./
+COPY scripts/migrate_sessions.py ./scripts/
 
 ENV PYTHONPATH=/app
 EXPOSE 8001
