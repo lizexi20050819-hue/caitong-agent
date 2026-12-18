@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import MarkdownContent from './components/MarkdownContent.vue'
+import Account from './components/Account.vue'
 import AgentSteps from './components/AgentSteps.vue'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || ''
@@ -17,7 +18,9 @@ const canSend = computed(() => input.value.trim().length > 0 && !loading.value)
 
 const statusLabel = computed(() => {
   if (!activeConversationId.value) return '新对话'
-  if (loading.value || activeConversationStatus.value === 'pending') return '生成中…'
+  if (loading.value) return '生成中…'
+  if (activeConversationStatus.value === 'pending') return '等待回复'
+  if (activeConversationStatus.value === 'failed') return '分析未完成'
   return '已连接历史'
 })
 
@@ -32,7 +35,7 @@ async function request(path, options = {}) {
   })
 
   if (!response.ok) {
-    const detail = await response.text()
+    const detail = (await response.json().catch(() => ({}))).detail
     throw new Error(detail || `请求失败：${response.status}`)
   }
 
@@ -41,7 +44,7 @@ async function request(path, options = {}) {
 
 function previewLabel(text, pending = false) {
   const base = (text || '').slice(0, 50)
-  return pending ? `${base}（生成中…）` : base
+  return pending ? `${base}（等待回复）` : base
 }
 
 function upsertConversation(conversationId, preview, status = 'ready') {
@@ -109,7 +112,8 @@ async function deleteConversation(conversationId) {
 
   error.value = ''
   try {
-    await request(`/api/chat/${conversationId}`, { method: 'DELETE' })
+    const result = await request(`/api/chat/${conversationId}`, { method: 'DELETE' })
+    if (!result.deleted) throw new Error('对话不存在或正在生成')
     conversations.value = conversations.value.filter((item) => item.conversation_id !== conversationId)
 
     if (activeConversationId.value === conversationId) {
@@ -135,6 +139,7 @@ function handleSSEEvent(eventType, data, msgIndex) {
       msg.content += data.text || ''
       break
     case 'done':
+      msg.content = data.response ?? msg.content
       msg.toolsUsed = data.tools_used || []
       if (data.conversation_id) {
         activeConversationId.value = data.conversation_id
@@ -144,8 +149,9 @@ function handleSSEEvent(eventType, data, msgIndex) {
       refreshConversations()
       break
     case 'error':
-      msg.content = data.message || '请求失败'
-      activeConversationStatus.value = 'ready'
+      messages.value.splice(msgIndex, 1)
+      error.value = data.message || '请求失败'
+      activeConversationStatus.value = 'failed'
       loading.value = false
       refreshConversations()
       break
@@ -156,23 +162,28 @@ async function readSSEStream(response, msgIndex) {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let currentEvent = ''
+  let terminal = false
 
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
+      if (done) {
+        if (!terminal) throw new Error('连接中断，分析未完成')
+        break
+      }
       buffer += decoder.decode(value, { stream: true })
 
       const lines = buffer.split('\n')
       buffer = lines.pop() || ''
 
-      let currentEvent = ''
       for (const line of lines) {
         if (line.startsWith('event: ')) {
           currentEvent = line.slice(7).trim()
         } else if (line.startsWith('data: ')) {
           try {
             const data = JSON.parse(line.slice(6))
+            terminal = currentEvent === 'done' || currentEvent === 'error'
             handleSSEEvent(currentEvent || 'message', data, msgIndex)
             currentEvent = ''
           } catch (_) {
@@ -183,6 +194,36 @@ async function readSSEStream(response, msgIndex) {
     }
   } finally {
     reader.releaseLock()
+  }
+}
+
+async function streamPending(msgIndex) {
+  const response = await fetch(`${API_BASE}/api/chat/${activeConversationId.value}/stream`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  })
+
+  if (!response.ok) {
+    throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`)
+  }
+
+  await readSSEStream(response, msgIndex)
+}
+
+async function retryPending() {
+  if (loading.value) return
+  loading.value = true
+  error.value = ''
+  const index = messages.value.length
+  messages.value.push({ role: 'assistant', content: '', thinking: [], toolsUsed: [] })
+  try {
+    await streamPending(index)
+  } catch (err) {
+    messages.value.splice(index, 1)
+    error.value = err.message
+    loading.value = false
+    await refreshConversations()
   }
 }
 
@@ -220,7 +261,7 @@ async function sendMessage() {
       })
 
       if (!response.ok) {
-        throw new Error(await response.text() || `HTTP ${response.status}`)
+        throw new Error((await response.json().catch(() => ({}))).detail || `HTTP ${response.status}`)
       }
 
       await readSSEStream(response, msgIndex)
@@ -237,25 +278,22 @@ async function sendMessage() {
     activeConversationStatus.value = 'pending'
     upsertConversation(begun.conversation_id, begun.preview || content, 'pending')
 
-    const response = await fetch(`${API_BASE}/api/chat/${begun.conversation_id}/stream`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-    })
-
-    if (!response.ok) {
-      throw new Error(await response.text() || `HTTP ${response.status}`)
-    }
-
-    await readSSEStream(response, msgIndex)
+    await streamPending(msgIndex)
   } catch (err) {
     error.value = `请求失败：${err.message}`
-    messages.value[msgIndex].content = '请求失败，请确认后端已经启动：scripts/run_backend.ps1'
+    messages.value.splice(msgIndex, 1)
     loading.value = false
     if (activeConversationId.value) {
       await refreshConversations()
     }
   }
+}
+
+function changeAccount() {
+  newConversation()
+  conversations.value = []
+  input.value = ''
+  refreshConversations()
 }
 
 onMounted(refreshConversations)
@@ -272,7 +310,8 @@ onMounted(refreshConversations)
         </div>
       </div>
 
-      <button class="primary-button" type="button" @click="newConversation">新对话</button>
+      <Account :request="request" :disabled="loading || loadingHistory" @changed="changeAccount" />
+      <button class="primary-button" type="button" :disabled="loading" @click="newConversation">新对话</button>
 
       <div class="history-header">
         <span>历史对话</span>
@@ -319,6 +358,12 @@ onMounted(refreshConversations)
           <p class="eyebrow">多轮对话</p>
           <h2>输入股票、ETF 或追问上下文</h2>
         </div>
+        <button
+          v-if="!loading && ['pending', 'failed'].includes(activeConversationStatus)"
+          type="button"
+          class="primary-button"
+          @click="retryPending"
+        >重新生成</button>
         <span class="status-pill" :class="{ pending: statusLabel === '生成中…' }">{{ statusLabel }}</span>
       </header>
 
@@ -357,6 +402,7 @@ onMounted(refreshConversations)
       <form class="composer" @submit.prevent="sendMessage">
         <textarea
           v-model="input"
+          maxlength="4000"
           rows="2"
           placeholder="输入你的问题，例如：分析一下贵州茅台"
           @keydown.enter.exact.prevent="sendMessage"
