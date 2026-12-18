@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: caitong
+      POSTGRES_DB: caitong
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U caitong -d caitong"]
+      interval: 5s
+      timeout: 4s
+      retries: 15
+    volumes:
+      - caitong-pg:/var/lib/postgresql/data
+    networks: [caitong-net]
+  backend:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://caitong:${POSTGRES_PASSWORD}@postgres:5432/caitong
+    command:
+      - sh
+      - -ec
+      - |
+        python -m alembic upgrade head
+        if [ -f /app/data/sessions.db ]; then python -m scripts.migrate_sessions /app/data/sessions.db; fi
+        exec uvicorn backend.app.main:app --host 0.0.0.0 --port 8001
+
+volumes:
+  caitong-pg:

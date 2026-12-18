@@ -2,8 +2,6 @@ services:
   backend:
     build:
       context: .
-      provenance: false
-      sbom: false
     container_name: caitong-backend
     restart: always
     environment:
@@ -11,11 +9,26 @@ services:
       - CORS_ORIGINS=${CORS_ORIGINS:-*}
       - LLM_PROVIDER=${LLM_PROVIDER}
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
-      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-chat}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-flash}
       - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
+      - METRICS_TOKEN=${METRICS_TOKEN:-}
+      - API_PER_MINUTE=${API_PER_MINUTE:-120}
+      - AUTH_PER_MINUTE=${AUTH_PER_MINUTE:-10}
+      - GUEST_DAILY_RUNS=${GUEST_DAILY_RUNS:-5}
+      - GUEST_IP_DAILY_RUNS=${GUEST_IP_DAILY_RUNS:-30}
+      - USER_DAILY_RUNS=${USER_DAILY_RUNS:-50}
+      - MAX_ACTIVE_RUNS=${MAX_ACTIVE_RUNS:-2}
+      - FORWARDED_ALLOW_IPS=*
       - SESSION_DB_PATH=/app/data/sessions.db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 10s
     volumes:
       - ./data:/app/data              # SQLite 持久化，重启不丢会话
     networks:
@@ -24,14 +37,13 @@ services:
   frontend:
     build:
       context: ./frontend-vue
-      provenance: false
-      sbom: false
     container_name: caitong-frontend
     restart: always
     ports:
-      - "80:80"                        # 仅前端对外暴露
+      - "${FRONTEND_BIND:-80}:80"                        # 仅前端对外暴露
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - caitong-net
 
