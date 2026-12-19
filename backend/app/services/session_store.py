@@ -6,6 +6,7 @@ from typing import Any
 
 import sqlalchemy as sa
 
+from backend.app.config import ACTIVE
 from backend.app.db import Conversation, LegacyImport, Message, Run, engine, session
 
 
@@ -84,7 +85,7 @@ def delete_session(conversation_id, visitor_id=""):
     with session() as db, db.begin():
         return bool(db.execute(sa.delete(Conversation).where(
             Conversation.id == conversation_id, Conversation.owner == visitor_id,
-            ~sa.exists().where(Run.conversation_id == conversation_id, Run.status == "running")
+            ~sa.exists().where(Run.conversation_id == conversation_id, Run.status.in_(ACTIVE))
         )).rowcount)
 
 
@@ -117,6 +118,27 @@ def ui_messages(
     raw = load_session(conversation_id, visitor_id)
     if raw is None:
         return None
+    return _visible(raw)
+
+
+def history_snapshot(cid, owner):
+    # A single statement sees the same commit for messages, status and active ID.
+    with session() as db:
+        rows = db.execute(sa.select(Conversation.status, Conversation.preview, Run.id, Message.payload)
+            .select_from(Conversation)
+            .outerjoin(Run, sa.and_(Run.conversation_id == Conversation.id,
+                                    Run.owner == owner, Run.status.in_(ACTIVE)))
+            .outerjoin(Message, Message.conversation_id == Conversation.id)
+            .where(Conversation.id == cid, Conversation.owner == owner)
+            .order_by(Message.position)).all()
+        if not rows:
+            return None
+        status, preview, rid, _ = rows[0]
+        return {"conversation_id": cid, "status": status, "preview": preview,
+                "active_run_id": rid, "messages": _visible(r.payload for r in rows if r.payload)}
+
+
+def _visible(raw):
     ui: list[dict[str, str]] = []
     for m in raw:
         role = m.get("role")
@@ -133,7 +155,7 @@ def list_sessions(visitor_id=""):
         rows = db.scalars(sa.select(Conversation).where(
             Conversation.owner == visitor_id).order_by(Conversation.updated.desc()))
         return [{"conversation_id": row.id, "status": row.status,
-                 "preview": row.preview + ("（生成中…）" if row.status == "pending" else "（未完成）" if row.status == "failed" else "")}
+                 "preview": row.preview + ("（生成中…）" if row.status == "pending" else "（未完成）" if row.status in ("failed", "cancelled", "timeout") else "")}
                 for row in rows]
 
 
@@ -144,6 +166,14 @@ async def async_init_db() -> None:
 async def async_save_session(
     conversation_id: str, messages: list[dict[str, Any]], visitor_id: str = ""
 ) -> None:
+    from backend.app.services.run_context import current_run
+    ctx = current_run.get()
+    if ctx is not None:
+        # Commit the final answer together with the terminal event, under the run lock.
+        if (conversation_id, visitor_id) != (ctx.cid, ctx.owner):
+            raise RuntimeError("Run does not own conversation")
+        ctx.messages = messages
+        return
     await asyncio.to_thread(save_session, conversation_id, messages, visitor_id)
 
 

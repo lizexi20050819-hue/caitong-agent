@@ -12,6 +12,7 @@ from backend.app.services.fetchers import cache
 def temp_db(tmp_path, monkeypatch):
     """Isolated SQLite DB for each test."""
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr("backend.app.config.REDIS_URL", "")
     db = tmp_path / "test_sessions.db"
     monkeypatch.setenv("SESSION_DB_PATH", str(db))
     session_store.init_db()

@@ -95,7 +95,7 @@ def test_chat_run_mocked(mock_run, client, temp_db):
         "tools_used": ["get_market_data"],
         "status": "ready",
     }
-    session_store.save_session("begin01", [], TEST_VISITOR)
+    session_store.save_session("begin01", [{"role":"user", "content":"test"}], TEST_VISITOR)
     resp = client.post("/api/chat/begin01/run")
     assert resp.status_code == 200
     assert resp.json()["response"] == "测试回复"

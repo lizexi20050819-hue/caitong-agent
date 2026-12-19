@@ -23,7 +23,7 @@ from backend.app.services.fetchers import (
 )
 from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
 from backend.app.services.fetchers.utils import em_stock_name
-from backend.app.services.llm import get_async_http, load_config, model_options
+from backend.app.services.llm import complete_async, load_config
 from backend.app.services.market_data import fetch_market_data
 
 # Cache for stock + fund name → code mapping (loaded once each)
@@ -598,29 +598,12 @@ async def role_play_investor(investor_name: str, stock_data: str) -> dict[str, A
     )
     user_prompt = prompt_template.format(data=stock_data)
 
-    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    payload: dict[str, Any] = {
-        **model_options(config),
-        "messages": [
+    try:
+        response = await complete_async([
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.5,
-        "max_tokens": 256,
-    }
-
-    try:
-        resp = await get_async_http().post(
-            url,
-            headers={
-                "Authorization": f"Bearer {config['api_key']}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=30,  # investor eval is a short prompt, override default
-        )
-        resp.raise_for_status()
-        content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+        ], temperature=0.5, max_tokens=256, timeout=30, operation="investor")
+        content = (response["choices"][0]["message"].get("content") or "").strip()
 
         # Parse JSON from LLM response (may have markdown code fences)
         json_match = _re.search(r'\{[^{}]*"score"[^{}]*\}', content, _re.DOTALL)

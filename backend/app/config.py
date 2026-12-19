@@ -26,3 +26,9 @@ ORIGINS = [x.strip() for x in os.getenv("CORS_ORIGINS", "*").split(",") if x.str
 SECURE = os.getenv("COOKIE_SECURE", "false").lower() in ("true", "1")
 METRICS_TOKEN = os.getenv("METRICS_TOKEN", "")
 SESSION_SECONDS = 30 * 86400
+
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
+RUN_TIMEOUT = limit("RUN_TIMEOUT_SECONDS", 900)
+WORKER_CONCURRENCY = limit("WORKER_CONCURRENCY", 3)
+LEASE_SECONDS = 45
+ACTIVE = ("queued", "running")

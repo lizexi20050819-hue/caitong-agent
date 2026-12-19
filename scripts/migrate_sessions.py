@@ -24,7 +24,11 @@ def migrate(path):
                        for t in Base.metadata.sorted_tables):
                     raise ValueError("Destination must be empty for a full SQLite snapshot")
                 conn.exec_driver_sql("BEGIN")
+                tables = set(sa.inspect(conn).get_table_names())
+                added = {"jobs", "run_events", "llm_calls"}
                 for table in Base.metadata.sorted_tables:
+                    if table.name in added and tables.isdisjoint(added):
+                        continue  # Phase 1 snapshot
                     for rows in conn.execute(sa.select(table)).mappings().partitions(500):
                         db.execute(table.insert(), [dict(row) for row in rows])
                 db.add(LegacyImport(id=marker))

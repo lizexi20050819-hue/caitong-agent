@@ -7,7 +7,7 @@ import sqlalchemy as sa
 from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql, sqlite
 
-from backend.app.config import limit
+from backend.app.config import ACTIVE, limit
 from backend.app.db import Bucket, Conversation, Run, session
 
 
@@ -35,24 +35,27 @@ def throttle(request, auth=False):
 
 def reserve(owner, cid=None):
     with session() as db, db.begin():
-        # Serialize admission for this owner even across processes.
-        consume(db, "daily", owner, 86400, limit(
-            "USER_DAILY_RUNS", 50) if owner.startswith("user:") else limit("GUEST_DAILY_RUNS", 5))
-        now = time.time()
-        active = sa.and_(Run.owner == owner, Run.status == "running")
-        db.execute(sa.update(Run).where(active, Run.started < now - 960)
-                   .values(status="timeout", finished=now))
-        if cid is not None:
-            conv = db.get(Conversation, cid, with_for_update=True)
-            if not conv or conv.owner != owner:
-                raise HTTPException(404, "对话不存在")
-            if db.scalar(sa.select(Run.id).where(active, Run.conversation_id == cid)):
-                raise HTTPException(409, "当前对话正在生成")
-        if db.scalar(sa.select(sa.func.count()).select_from(Run).where(active)) >= limit("MAX_ACTIVE_RUNS", 2):
-            raise HTTPException(429, "同时运行的任务过多")
-        rid = uuid4().hex
-        db.add(Run(id=rid, owner=owner, conversation_id=cid, status="running", started=now))
-        return rid
+        return admit(db, owner, cid, "running")
+
+
+def admit(db, owner, cid, status):
+    # Serialize admission for this owner even across processes.
+    consume(db, "daily", owner, 86400, limit(
+        "USER_DAILY_RUNS", 50) if owner.startswith("user:") else limit("GUEST_DAILY_RUNS", 5))
+    now = time.time()
+    active = sa.and_(Run.owner == owner, Run.status.in_(ACTIVE))
+    if cid is not None:
+        conv = db.get(Conversation, cid, with_for_update=True)
+        if not conv or conv.owner != owner:
+            raise HTTPException(404, "对话不存在")
+        if db.scalar(sa.select(Run.id).where(active, Run.conversation_id == cid)):
+            raise HTTPException(409, "当前对话正在生成")
+    if db.scalar(sa.select(sa.func.count()).select_from(Run).where(active)) >= limit("MAX_ACTIVE_RUNS", 2):
+        raise HTTPException(429, "同时运行的任务过多")
+    rid = uuid4().hex
+    db.add(Run(id=rid, owner=owner, conversation_id=cid, status=status, started=now))
+    db.flush()
+    return rid
 
 
 def finish(rid, status):

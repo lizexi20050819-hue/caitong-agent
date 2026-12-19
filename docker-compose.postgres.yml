@@ -14,12 +14,29 @@ services:
     volumes:
       - caitong-pg:/var/lib/postgresql/data
     networks: [caitong-net]
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - caitong-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [caitong-net]
+
   backend:
     depends_on:
+      redis:
+        condition: service_healthy
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg://caitong:${POSTGRES_PASSWORD}@postgres:5432/caitong
+      REDIS_URL: redis://redis:6379/0
+      RUN_TIMEOUT_SECONDS: ${RUN_TIMEOUT_SECONDS:-900}
+      DATABASE_URL: &database_url postgresql+psycopg://caitong:${POSTGRES_PASSWORD}@postgres:5432/caitong
     command:
       - sh
       - -ec
@@ -28,5 +45,38 @@ services:
         if [ -f /app/data/sessions.db ]; then python -m scripts.migrate_sessions /app/data/sessions.db; fi
         exec uvicorn backend.app.main:app --host 0.0.0.0 --port 8001
 
+  worker:
+    build: .
+    command: ["python", "-m", "backend.app.worker"]
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://redis:6379/0
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      LLM_PRICE_INPUT_PER_M: ${LLM_PRICE_INPUT_PER_M:-2}
+      LLM_PRICE_OUTPUT_PER_M: ${LLM_PRICE_OUTPUT_PER_M:-8}
+    volumes:
+      - ./data:/app/data
+    networks: [caitong-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import redis; assert redis.Redis(host='redis').exists('caitong:worker')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 8s
+
 volumes:
+  caitong-redis:
   caitong-pg:

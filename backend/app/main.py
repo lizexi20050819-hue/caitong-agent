@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from contextlib import asynccontextmanager, suppress
 import secrets
 
 import sqlalchemy as sa
@@ -14,10 +16,36 @@ from backend.app.db import Conversation, session
 from backend.app.services import observability
 from backend.app.services.fetchers.cache import breaker_stats, cache_stats
 
-app = FastAPI(title="财通Agent", version="3.0.0")
+
+async def maintain_jobs():
+    from backend.app import worker
+    from backend.app.services import job_store
+
+    while True:
+        try:
+            queued = await asyncio.to_thread(job_store.sweep, not config.REDIS_URL)
+            for rid in queued:
+                await worker.dispatch(rid)
+        except Exception:
+            logging.getLogger(__name__).exception("Job maintenance failed")
+        await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    maintenance = asyncio.create_task(maintain_jobs())
+    try:
+        yield
+    finally:
+        maintenance.cancel()
+        with suppress(asyncio.CancelledError):
+            await maintenance
+
+
+app = FastAPI(lifespan=lifespan, title="财通Agent", version="3.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=config.ORIGINS,
                    allow_credentials="*" not in config.ORIGINS,
-                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "Authorization"])
+                   allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "Authorization", "Idempotency-Key", "Last-Event-ID"])
 app.include_router(auth.router)
 app.include_router(chat.router)
 
@@ -64,4 +92,16 @@ def metrics(request: Request):
     if not config.METRICS_TOKEN or not secrets.compare_digest(
             request.headers.get("authorization", "").encode(), f"Bearer {config.METRICS_TOKEN}".encode()):
         raise HTTPException(403, "无访问权限")
+    if config.REDIS_URL:
+        import json
+        from redis import Redis, RedisError
+        from backend.app.worker import PULSE
+        try:
+            with Redis.from_url(config.REDIS_URL, socket_timeout=2, socket_connect_timeout=2) as client:
+                data = client.get(PULSE)
+        except RedisError:
+            raise HTTPException(503, "Redis 未就绪") from None
+        if not data:
+            raise HTTPException(503, "Worker 未就绪")
+        return json.loads(data)
     return {"agent": observability.snapshot(), "cache": cache_stats(), "circuit_breakers": breaker_stats()}

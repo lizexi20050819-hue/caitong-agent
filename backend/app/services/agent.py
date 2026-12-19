@@ -19,14 +19,15 @@ from pathlib import Path
 from typing import Any
 
 from backend.app.services import observability
-from backend.app.services.llm import async_stream_llm, get_async_http, get_sync_http, load_config, model_options
+from backend.app.services.llm import (
+    async_stream_llm, complete as _call_llm, complete_async as _call_llm_async,
+)
 from backend.app.services.session_store import (
     async_delete_session,
     async_list_sessions,
     async_load_session,
     async_save_session,
-    async_ui_messages,
-    stored_status,
+    history_snapshot,
     session_status,
 )
 from backend.app.services.tools import TOOL_MAP, TOOL_SCHEMAS
@@ -234,84 +235,6 @@ def _append_assistant_reply(response: dict, messages: list[dict]) -> None:
 # ═══════════════════════════════════════════════════════════════════════════
 #  LLM helpers — sync (for tests / sync helpers) + async (for production)
 # ═══════════════════════════════════════════════════════════════════════════
-
-
-def _call_llm(messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """Call DeepSeek/OpenAI API (sync — used by sync helpers and tests)."""
-    config = load_config()
-    if config is None:
-        raise RuntimeError("未配置 LLM API Key")
-
-    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    body: dict[str, Any] = {
-        **model_options(config), "messages": messages,
-        "temperature": 0.3, "max_tokens": 4096,
-    }
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
-
-    started = time.perf_counter()
-    try:
-        resp = get_sync_http().post(
-            url,
-            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
-            json=body,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception:
-        observability.METRICS.record_llm_call(
-            (time.perf_counter() - started) * 1000, ok=False
-        )
-        raise
-    prompt_tokens, completion_tokens = observability.usage_from_response(payload)
-    observability.METRICS.record_llm_call(
-        (time.perf_counter() - started) * 1000,
-        prompt_tokens,
-        completion_tokens,
-        ok=True,
-    )
-    return payload
-
-
-async def _call_llm_async(messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """Call DeepSeek/OpenAI API (async — used by production code)."""
-    config = load_config()
-    if config is None:
-        raise RuntimeError("未配置 LLM API Key")
-
-    url = (config.get("base_url") or "https://api.deepseek.com").rstrip("/") + "/chat/completions"
-    body: dict[str, Any] = {
-        **model_options(config), "messages": messages,
-        "temperature": 0.3, "max_tokens": 4096,
-    }
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
-
-    started = time.perf_counter()
-    try:
-        resp = await get_async_http().post(
-            url,
-            headers={"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"},
-            json=body,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-    except Exception:
-        observability.METRICS.record_llm_call(
-            (time.perf_counter() - started) * 1000, ok=False
-        )
-        raise
-    prompt_tokens, completion_tokens = observability.usage_from_response(payload)
-    observability.METRICS.record_llm_call(
-        (time.perf_counter() - started) * 1000,
-        prompt_tokens,
-        completion_tokens,
-        ok=True,
-    )
-    return payload
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -981,15 +904,16 @@ async def start_chat(user_message: str, visitor_id: str = "") -> dict[str, Any]:
     return result
 
 
-async def continue_chat(conv_id: str, user_message: str, visitor_id: str = "") -> dict[str, Any]:
+async def continue_chat(conv_id: str, user_message: str, visitor_id: str = "", *, saved=False) -> dict[str, Any]:
     """继续已有对话。Agent 记得之前的上下文和工具调用结果。"""
     loaded = await async_load_session(conv_id, visitor_id)
     if loaded is None:
         return {"error": "对话已过期，请重新开始", "conversation_id": None}
     messages = loaded
 
-    messages.append({"role": "user", "content": user_message})
-    await async_save_session(conv_id, messages, visitor_id)
+    if not saved:
+        messages.append({"role": "user", "content": user_message})
+        await async_save_session(conv_id, messages, visitor_id)
 
     if refusal := off_topic_reply(
         user_message,
@@ -1018,23 +942,7 @@ async def delete_chat(conv_id: str, visitor_id: str = "") -> bool:
 
 async def get_chat_history(conv_id: str, visitor_id: str = "") -> dict[str, Any] | None:
     """Load conversation for UI restore after page/backend restart."""
-    raw = await async_load_session(conv_id, visitor_id)
-    if raw is None:
-        return None
-    ui = await async_ui_messages(conv_id, visitor_id)
-    if ui is None:
-        return None
-    preview = ""
-    for m in ui:
-        if m["role"] == "user":
-            preview = m["content"][:50]
-            break
-    return {
-        "conversation_id": conv_id,
-        "preview": preview,
-        "status": await asyncio.to_thread(stored_status, conv_id, visitor_id) or session_status(raw),
-        "messages": ui,
-    }
+    return await asyncio.to_thread(history_snapshot, conv_id, visitor_id)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1181,7 +1089,7 @@ async def run_chat_stream(conv_id: str, visitor_id: str = ""):
         yield event
 
 
-async def continue_chat_stream(conv_id: str, user_message: str, visitor_id: str = ""):
+async def continue_chat_stream(conv_id: str, user_message: str, visitor_id: str = "", *, saved=False):
     """Streaming version of ``continue_chat`` — yields SSE events."""
     loaded = await async_load_session(conv_id, visitor_id)
     if loaded is None:
@@ -1189,8 +1097,9 @@ async def continue_chat_stream(conv_id: str, user_message: str, visitor_id: str 
         return
     messages = loaded
 
-    messages.append({"role": "user", "content": user_message})
-    await async_save_session(conv_id, messages, visitor_id)
+    if not saved:
+        messages.append({"role": "user", "content": user_message})
+        await async_save_session(conv_id, messages, visitor_id)
 
     if refusal := off_topic_reply(
         user_message,

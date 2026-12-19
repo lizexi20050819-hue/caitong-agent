@@ -49,10 +49,6 @@ def get_visitor_id(request: Request, response: Response):
             user = current(db, request)
             if user:
                 return "user:" + user.id
-    if request.method == "POST" and request.url.path != "/api/chat/begin":
-        ip = request.client.host if request.client else "unknown"
-        with session() as db, db.begin():
-            consume(db, "guest_ip", ip, 86400, config.limit("GUEST_IP_DAILY_RUNS", 30))
     guest = visitor(request)
     if not guest:
         guest = uuid4().hex
@@ -86,8 +82,7 @@ def sign_in(credentials, request, response, create):
         guest = visitor(request)
         if guest:
             owner = "user:" + user.id
-            if db.scalar(sa.select(Run.id).where(Run.owner == guest, Run.status == "running",
-                                                 Run.started > time.time()-960)):
+            if db.scalar(sa.select(Run.id).where(Run.owner == guest, Run.status.in_(config.ACTIVE))):
                 raise HTTPException(409, "请等待当前分析结束后再登录")
             db.execute(sa.update(Conversation).where(Conversation.owner == guest).values(owner=owner))
             db.execute(sa.update(Run).where(Run.owner == guest).values(owner=owner))

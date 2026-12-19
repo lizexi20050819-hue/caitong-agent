@@ -59,6 +59,42 @@ class Run(Base):
                               postgresql_where=sa.text("status = 'running'")),)
 
 
+class Job(Base):
+    """Durable queue entry. Redis only transports the opaque run id."""
+    __tablename__ = "jobs"
+    id = sa.Column(sa.ForeignKey("agent_runs.id", ondelete="CASCADE"), primary_key=True)
+    conversation_id = sa.Column(sa.ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    request_key = sa.Column(sa.String(64), unique=True)
+    fingerprint = sa.Column(sa.String(64), nullable=False)
+    kind = sa.Column(sa.String(24), nullable=False)
+    question = sa.Column(sa.Text)
+    deadline = sa.Column(sa.Float, nullable=False, index=True)
+    heartbeat = sa.Column(sa.Float)
+    sequence = sa.Column(sa.Integer, nullable=False, default=0)
+
+
+class RunEvent(Base):
+    __tablename__ = "run_events"
+    run_id = sa.Column(sa.ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    sequence = sa.Column(sa.Integer, primary_key=True)
+    kind = sa.Column(sa.String(24), nullable=False)
+    payload = sa.Column(sa.JSON, nullable=False)
+
+
+class ModelCall(Base):
+    __tablename__ = "llm_calls"
+    id = sa.Column(sa.Integer, primary_key=True)
+    run_id = sa.Column(sa.ForeignKey("agent_runs.id", ondelete="CASCADE"), index=True, nullable=False)
+    model = sa.Column(sa.String(160), nullable=False)
+    operation = sa.Column(sa.String(32), nullable=False)
+    created = sa.Column(sa.Float, nullable=False)
+    duration_ms = sa.Column(sa.Integer, nullable=False)
+    success = sa.Column(sa.Boolean, nullable=False)
+    input_tokens = sa.Column(sa.Integer)
+    output_tokens = sa.Column(sa.Integer)
+    estimated_cny = sa.Column(sa.Numeric(18, 9))
+
+
 class Bucket(Base):
     __tablename__ = "usage_buckets"
     key = sa.Column(sa.String(160), primary_key=True)
