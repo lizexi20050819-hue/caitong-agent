@@ -16,7 +16,7 @@ RUN --mount=type=bind,source=requirements,target=/deps \
 
 COPY backend/ ./backend/
 COPY alembic.ini ./
-COPY scripts/migrate_sessions.py ./scripts/
+COPY scripts/migrate_sessions.py scripts/audit_feeds.py ./scripts/
 
 ENV PYTHONPATH=/app
 EXPOSE 8001

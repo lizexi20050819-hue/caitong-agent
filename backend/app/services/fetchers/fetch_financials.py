@@ -3,7 +3,7 @@
 Data sources:
   - RPT_DMSK_FN_INCOME  → revenue, profit, margins
   - RPT_DMSK_FN_BALANCE → assets, equity, debt ratio, current ratio
-  - RPT_DIVIDEND_HISTORY → dividend records for yield calculation
+  - F10 → annual cash distributions and detailed balance sheets
 """
 
 from __future__ import annotations
@@ -94,11 +94,23 @@ def _fetch(code: str, current_price: float | None) -> dict:
         # Financial health from balance sheet
         health: dict[str, Any] = {}
         health["debt_ratio"] = to_num(latest_bal.get("DEBT_ASSET_RATIO"))
+        if latest_bal and latest_bal.get("TOTAL_CURRENT_ASSETS") is None and latest_bal.get("CURRENT_RATIO") is not None:
+            symbol = ("SH" if code.startswith(("6", "9")) else "SZ") + code
+            detail = _em_get("https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/zcfzbAjaxNew",
+                             params={"companyType": "4", "reportDateType": "0", "reportType": "1",
+                                     "dates": latest_date, "code": symbol}, timeout=6)
+            for item in (detail or {}).get("data") or []:
+                if item.get("SECURITY_CODE") == code and str(item.get("REPORT_DATE"))[:10] == latest_date:
+                    latest_bal = item
+                    break
         assets = to_num(latest_bal.get("TOTAL_CURRENT_ASSETS"))
         liabilities = to_num(latest_bal.get("TOTAL_CURRENT_LIAB"))
         health["current_ratio"] = (round(assets / liabilities, 4)
                                    if assets is not None and liabilities and liabilities > 0 else None)
-        health["quick_ratio"] = None  # Not directly available in new API
+        inventory = to_num(latest_bal.get("INVENTORY"))
+        health["quick_ratio"] = (round((assets - inventory) / liabilities, 4)
+                                 if assets is not None and inventory is not None and liabilities and liabilities > 0
+                                 else None)
         health["roa"] = None  # Could compute if needed
         health["roic"] = None  # ROE and leverage alone cannot establish ROIC.
         out["financial_health"] = health
@@ -113,7 +125,6 @@ def _fetch(code: str, current_price: float | None) -> dict:
         if resp_div:
             # lnfhrz = annual dividend summary, fhyx = dividend intention details
             lnfhrz = resp_div.get("lnfhrz") or []
-            fhyx = resp_div.get("fhyx") or []
 
             # Annual dividend totals (亿元)
             div_yearly = sorted(lnfhrz, key=lambda r: str(r.get("STATISTICS_YEAR", "")))
@@ -122,13 +133,12 @@ def _fetch(code: str, current_price: float | None) -> dict:
                 to_yi(r.get("TOTAL_DIVIDEND")) for r in div_yearly[-6:]
             ]
 
-            # Dividend yield from latest annual total
-            if div_yearly and current_price and current_price > 0:
-                latest_div = to_num(div_yearly[-1].get("TOTAL_DIVIDEND"))
-                if latest_div:
-                    # Estimate per-share dividend from total shares
-                    # Approximate: use the equity field or just report total
-                    out["dividend_yields"] = []  # per-share yield requires share count
+            year = str(today().year - 1)
+            for item in div_yearly:
+                if str(item.get("STATISTICS_YEAR")) == year and item.get("SECURITY_CODE") == code:
+                    out["cash_year"] = year
+                    out["cash_total"] = to_num(item.get("TOTAL_DIVIDEND"))
+                    break
     except Exception:
         logger.debug("Dividend fetch failed, continuing without dividend data")
 

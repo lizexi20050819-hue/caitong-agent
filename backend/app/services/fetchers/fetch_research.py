@@ -1,103 +1,44 @@
-"""Dimension 16 · A-share 研报汇总 — 券商评级 + 盈利预测."""
+"""Recent research reports, with per-institution EPS samples for one explicit year."""
+from collections import Counter
+from datetime import timedelta
+from statistics import mean
 
-from __future__ import annotations
-
-import logging
-from typing import Any
-
-from backend.app.services.fetchers.utils import (
-    _em_get, EM_DATACENTER, normalize_code, safe_fetch, to_num,
-)
-
-logger = logging.getLogger(__name__)
-
-RATINGS_CN = {"买入": "buy", "增持": "overweight", "中性": "hold", "减持": "underweight", "卖出": "sell"}
+from backend.app.services.fetchers.utils import _em_get, normalize_code, today, to_num
 
 
-def fetch_research(ticker: str) -> dict[str, Any]:
+def fetch_research(ticker):
     code = normalize_code(ticker)
-    return safe_fetch(lambda: _fetch(code), default={})
-
-
-def _fetch(code: str) -> dict:
-    out: dict[str, Any] = {}
-
-    # ── 研报列表 from eastmoney datacenter ─────────────────────────────────
-    reports = []
-    resp = _em_get(EM_DATACENTER, params={
-        "reportName": "RPT_STOCK_RESEARCH",
-        "columns": "ALL",
-        "filter": f'(SECURITY_CODE="{code}")',
-        "pageNumber": "1",
-        "pageSize": "20",
-        "sortTypes": "-1",
-        "sortColumns": "PUB_DATE",
-        "source": "WEB",
-        "client": "WEB",
+    end = today()
+    begin = end - timedelta(days=365)
+    response = _em_get("https://reportapi.eastmoney.com/report/list", params={
+        "code": code, "industryCode": "*", "industry": "*", "rating": "*",
+        "ratingChange": "*", "beginTime": begin.isoformat(), "endTime": end.isoformat(),
+        "pageNo": 1, "pageSize": 20, "qType": 0, "orgCode": "", "rcode": "",
+        "sortColumns": "publishDate", "sortTypes": "-1",
     })
-    if resp and resp.get("success"):
-        for item in (resp.get("result") or {}).get("data") or []:
-            raw_rating = str(item.get("RATING", ""))
-            reports.append({
-                "date": str(item.get("PUB_DATE", ""))[:10],
-                "institution": str(item.get("ORG_NAME", "")),
-                "analyst": str(item.get("ANALYST_NAME", "")),
-                "rating": RATINGS_CN.get(raw_rating, raw_rating),
-                "rating_raw": raw_rating,
-                "title": str(item.get("REPORT_TITLE", ""))[:100],
-                "eps_2026": to_num(item.get("EPS_2026") or item.get("FORECAST_EPS1")),
-                "eps_2027": to_num(item.get("EPS_2027") or item.get("FORECAST_EPS2")),
-                "eps_2028": to_num(item.get("EPS_2028") or item.get("FORECAST_EPS3")),
-            })
-    out["reports"] = reports
-    out["reports_available"] = bool(resp and resp.get("success"))
-
-    # ── 评级统计 ──────────────────────────────────────────────────────────
-    summary = {"buy": 0, "overweight": 0, "hold": 0, "underweight": 0, "sell": 0, "total": len(reports)}
-    for r in reports:
-        if r["rating"] in summary:
-            summary[r["rating"]] += 1
-
-    if reports and summary["total"] > 0:
-        buy_pct = summary["buy"] / summary["total"]
-        summary["consensus"] = (
-            "强烈看多" if buy_pct >= 0.7
-            else "看多" if buy_pct >= 0.5
-            else "中性" if summary["hold"] >= summary["buy"]
-            else "分歧较大"
-        )
-    else:
-        summary["consensus"] = "无数据"
-
-    out["rating_summary"] = summary
-
-    # ── 盈利预测 from eastmoney datacenter ────────────────────────────────
-    resp_eps = _em_get(EM_DATACENTER, params={
-        "reportName": "RPT_STOCK_FORECAST",
-        "columns": "ALL",
-        "filter": f'(SECURITY_CODE="{code}")',
-        "pageNumber": "1",
-        "pageSize": "1",
-        "sortTypes": "-1",
-        "sortColumns": "FORECAST_YEAR",
-        "source": "WEB",
-        "client": "WEB",
-    })
-    if resp_eps and resp_eps.get("success"):
-        items = (resp_eps.get("result") or {}).get("data") or []
-        if items:
-            item = items[0]
-            out["earnings_forecast"] = {
-                "预测年度": str(item.get("FORECAST_YEAR", "")),
-                "分析师数量": int(item.get("ANALYST_COUNT", 0)),
-                "EPS预测均值(元)": to_num(item.get("EPS_AVG")),
-                "EPS预测最小值": to_num(item.get("EPS_MIN")),
-                "EPS预测最大值": to_num(item.get("EPS_MAX")),
-            }
-        else:
-            out["earnings_forecast"] = {"分析师数量": 0}
-    else:
-        out["earnings_forecast"] = {"分析师数量": 0}
-
-    out["_status"] = "ok"
+    if not response or not isinstance(response.get("data"), list):
+        return {"warning": "研报列表不可用"}
+    rows = [r for r in response["data"] if r.get("stockCode") == code
+            and begin.isoformat() <= str(r.get("publishDate"))[:10] <= end.isoformat()]
+    if not rows:
+        return {"warning": "近一年没有可核对的研报记录"}
+    rows.sort(key=lambda r: r["publishDate"], reverse=True)
+    reports, eps = [], {}
+    year = str(response.get("currentYear") or "")
+    for row in rows:
+        org = row.get("orgSName") or row.get("orgName")
+        reports.append({"institution": org, "date": row["publishDate"][:10],
+                        "rating": row.get("emRatingName") or row.get("sRatingName")})
+        value = to_num(row.get("predictThisYearEps"))
+        if org and value is not None and year == str(end.year):
+            eps.setdefault(org, value)
+    counts = Counter(r["rating"] for r in reports if r["rating"])
+    top = [k for k in counts if counts[k] == max(counts.values())]
+    out = {"reports_available": True, "reports": reports,
+           "rating_summary": {"total": len(reports), "consensus": "、".join(top) or None,
+                              "distribution": "、".join(f"{r} {n} 篇" for r, n in counts.most_common())}}
+    if eps:
+        out["earnings_forecast"] = {"预测年度": year, "预测机构数": len(eps),
+                                    "EPS预测均值(元)": round(mean(eps.values()), 2),
+                                    "EPS预测最小值": min(eps.values()), "EPS预测最大值": max(eps.values())}
     return out

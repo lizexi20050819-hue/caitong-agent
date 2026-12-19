@@ -121,19 +121,19 @@ def _em_stock_metrics(code: str) -> dict[str, Any]:
     """Get brief metrics via eastmoney push2."""
     try:
         secid = eastmoney_secid(code)
-        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f43,f162,f167,f116,f170&ut={EM_UT}"
+        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f43,f164,f167,f116,f170&ut={EM_UT}"
         r = requests.get(url, timeout=8, proxies={"http": None, "https": None}, headers=_HEADERS)
         data = (r.json().get("data") or {})
 
         def _pe(v):
             n = to_num(v)
-            return round(n / 100, 2) if n and n > 100 else n
+            return round(n / 100, 2) if n is not None else None
 
         name = data.get("f58", code)
         return {
             "name": name if name and not name.isdigit() else code,
             "price": _pe(data.get("f43")),
-            "pe_ttm": _pe(data.get("f162")),
+            "pe_ttm": _pe(data.get("f164")),
             "pb": _pe(data.get("f167")),
             "market_cap": to_num(data.get("f116")),
             "daily_change_pct": to_num(data.get("f170")),

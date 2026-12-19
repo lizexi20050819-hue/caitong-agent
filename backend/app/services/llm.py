@@ -92,7 +92,10 @@ def _request(messages, tools, temperature=0.3, max_tokens=4096):
                 or ctx.cost >= float(os.getenv("RUN_COST_CNY", "2"))):
             raise BudgetExceeded("本次分析已达到模型预算")
         ctx.calls += 1
+    legacy = any(m.get("_evidence") and not m["_evidence"].get("version") for m in messages)
     messages = [{k: v for k, v in m.items() if k != "_evidence"} for m in messages]
+    if legacy and messages and messages[0].get("role") == "system":
+        messages[0]["content"] += "\n旧版历史可能包含错误的滚动PE和预设行业数据。如涉及估值、行业、研报或龙虎榜，请重新调用工具，不可沿用历史数字。"
     body = {**model_options(config), "messages": messages, "temperature": temperature,
             "max_tokens": max_tokens}
     if tools:

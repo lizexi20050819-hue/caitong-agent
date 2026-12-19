@@ -1,24 +1,15 @@
-"""Dimension 5 · A-share 估值 — computed from eastmoney K-line data.
-
-PE/PB 5-year percentile derived from eastmoney push2 K-line
-(which includes peTTM / pbMRQ fields per bar).
-"""
-
-from __future__ import annotations
-
-import logging
+"""Daily valuation snapshots from Eastmoney, independent of price K-lines."""
+from calendar import monthrange
+from datetime import date, timedelta
+from statistics import median
 from typing import Any
 
-import pandas as pd
-
 from backend.app.services.fetchers.utils import (
-    em_kline,
+    em_datacenter, today, em_realtime,
     normalize_code,
     safe_fetch,
     to_num,
 )
-
-logger = logging.getLogger(__name__)
 
 
 def fetch_valuation(
@@ -53,7 +44,7 @@ def _compute(
 ) -> dict:
     out: dict[str, Any] = {}
 
-    # ── 1. PE / PB + 5-year percentile from eastmoney K-line ─────────
+    # ── 1. PE / PB + 5-year percentile from daily snapshots ─────────
     _fill_em_pe_pb(out, code)
 
     # ── 2. PS(TTM) = market_cap / revenue ────────────────────────────────
@@ -68,57 +59,65 @@ def _compute(
     elif pe_ttm and growth and growth <= 0:
         out["peg"] = None  # negative growth → PEG meaningless
 
-    # ── 4. PE dynamic/static are same as TTM from eastmoney ────────────────
-    if pe_ttm:
-        out["pe_dynamic"] = pe_ttm
-        out["pe_static"] = pe_ttm
-
-    out["_status"] = "ok"
+    out["_status"] = "ok" if out.get("as_of") else "failed"
     return out
 
 
-def _fill_em_pe_pb(out: dict, code: str) -> None:
-    """PE, PB from eastmoney realtime snapshot.
+def valuation_rows(filter_str, order="TRADE_DATE"):
+    resp = em_datacenter("RPT_VALUEANALYSIS_DET", filter_str=filter_str,
+                         page_size=1500, sort_columns=order)
+    if not resp or not resp.get("success"):
+        return [], None
+    result = resp.get("result") or {}
+    return result.get("data") or [], result.get("count")
 
-    Historical percentile is computed from daily PE/PB data in K-line when
-    available (field availability varies by API version).
-    """
-    try:
-        from backend.app.services.fetchers.utils import em_realtime
 
-        # Get current PE/PB from realtime snapshot (reliable)
-        rt = em_realtime(code)
-        out.update({key: rt.get(key) for key in ("as_of", "warning", "source")})
-        pe_raw = rt.get("pe_ttm")
-        pb_raw = rt.get("pb")
-        if pe_raw and pe_raw > 0:
-            out["pe_ttm"] = pe_raw
-        if pb_raw and pb_raw > 0:
-            out["pb"] = pb_raw
+def history(code):
+    rows, _ = valuation_rows(f'(SECURITY_CODE="{code}")')
+    by_day = {}
+    end = today()
+    for row in rows:
+        if row.get("SECURITY_CODE") != code:
+            continue
+        try:
+            day = date.fromisoformat(str(row.get("TRADE_DATE"))[:10])
+        except ValueError:
+            continue
+        if day <= end:
+            by_day.setdefault(day, row)
+    return by_day
 
-        # Try K-line for historical PE/PB percentile (best-effort)
-        df = em_kline(code, days=365 * 5 + 30, freq="d", fqt=1)
-        if df.empty:
-            return
 
-        pe_cur = out.get("pe_ttm")
-        if pe_cur and "peTTM" in df.columns:
-            pe_series = df["peTTM"].apply(to_num).dropna()
-            if len(pe_series) > 0:
-                rank = (pe_series < pe_cur).sum()
-                out["pe_historical_percentile"] = round(rank / len(pe_series) * 100, 1)
-                out["pe_5y_min"] = round(float(pe_series.min()), 2)
-                out["pe_5y_max"] = round(float(pe_series.max()), 2)
-                out["pe_5y_median"] = round(float(pe_series.median()), 2)
-
-        pb_cur = out.get("pb")
-        if pb_cur and "pbMRQ" in df.columns:
-            pb_series = df["pbMRQ"].apply(to_num).dropna()
-            if len(pb_series) > 0:
-                rank = (pb_series < pb_cur).sum()
-                out["pb_historical_percentile"] = round(rank / len(pb_series) * 100, 1)
-                out["pb_5y_min"] = round(float(pb_series.min()), 2)
-                out["pb_5y_max"] = round(float(pb_series.max()), 2)
-                out["pb_5y_median"] = round(float(pb_series.median()), 2)
-    except Exception as exc:
-        out["_valuation_error"] = str(exc)[:200]
+def _fill_em_pe_pb(out, code):
+    data = history(code)
+    if not data:
+        quote = em_realtime(code)
+        out.update({k: quote.get(k) for k in ("pe_ttm", "pb", "source", "as_of")})
+        out["warning"] = "历史估值接口未返回有效记录，仅尝试展示行情快照，不计算分位"
+        return
+    end = max(data)
+    start = end.replace(year=end.year - 5, day=min(end.day, monthrange(end.year - 5, end.month)[1]))
+    days = sorted(day for day in data if day > start)
+    out.update(source="东方财富估值分析", as_of=end.isoformat(), period_start=days[0].isoformat(),
+               sample_count=len(days), pb_basis="MRQ")
+    warnings = []
+    for metric, col in (("pe", "PE_TTM"), ("pb", "PB_MRQ")):
+        current = to_num(data[end].get(col))
+        out["pe_ttm" if metric == "pe" else "pb"] = current
+        values = [(day, to_num(data[day].get(col))) for day in days]
+        valid = [(day, x) for day, x in values if x is not None and x > 0]
+        out[metric + "_count"] = len(valid)
+        if len(valid) < 1000 or valid[0][0] > start + timedelta(days=31):
+            warnings.append(metric.upper() + " 有效数据不足五年")
+            continue
+        series = [x for _, x in valid]
+        out[metric + "_5y_min"] = round(min(series), 2)
+        out[metric + "_5y_max"] = round(max(series), 2)
+        out[metric + "_5y_median"] = round(median(series), 2)
+        if current is not None and current > 0:
+            rank = sum(x < current for x in series)
+            out[metric + "_historical_percentile"] = round(100 * rank / len(series), 1)
+        else:
+            warnings.append(metric.upper() + " 最新值缺失或非正，未计算分位")
+    if warnings:
+        out["warning"] = "；".join(warnings)

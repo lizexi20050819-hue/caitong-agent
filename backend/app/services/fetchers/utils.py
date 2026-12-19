@@ -78,7 +78,7 @@ EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 EM_FIELDS_SNAPSHOT = "f2,f3,f12,f14,f20,f21,f43,f44,f45,f57,f58,f116,f162,f167,f170"
 # f2=new price, f3=change%, f12=code, f14=name, f20=mkt cap, f21=circ mkt cap,
 # f43=latest, f44=high, f45=low, f60=previous close, f57=code, f58=name,
-# f116=total mkt cap, f162=pe_ttm, f167=pb, f170=volume ratio
+# f116=total mkt cap, f162=dynamic PE, f164=pe_ttm, f167=pb, f170=volume ratio
 
 
 # ── safe wrappers ────────────────────────────────────────────────────────────
@@ -321,7 +321,7 @@ def _em_post(url: str, json_data: dict | None = None, timeout: int = _TIMEOUT) -
 
 # push2 K-line fields: date, open, close, high, low, volume, amount,
 # amplitude, change%, change, turnover%
-# NOTE: f116 (MarketCap), f162 (peTTM), f167 (pb) were removed by eastmoney;
+# NOTE: f116 (MarketCap), f164 (peTTM), f167 (pb) were removed by eastmoney;
 # use em_realtime() for those instead.
 EM_KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 
@@ -396,7 +396,7 @@ def em_realtime(code: str) -> dict:
     # Try eastmoney first
     try:
         secid = eastmoney_secid(code)
-        fields = "f57,f58,f43,f59,f60,f86,f116,f162,f167"
+        fields = "f57,f58,f43,f59,f60,f86,f116,f164,f167"
         params = {"secid": secid, "fields": fields, "ut": EM_UT}
         resp = _em_get(f"{EM_PUSH2}/stock/get", params=params)
         data = (resp or {}).get("data") or {}
@@ -409,7 +409,7 @@ def em_realtime(code: str) -> dict:
             "price": _em_parse_num(data.get("f43"), divisor=scale),
             "previous_close": _em_parse_num(data.get("f60"), divisor=scale),
             "market_cap": to_num(data.get("f116")),
-            "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f162"))),
+            "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f164"))),
             "pb": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f167"))),
         }
     except (ValueError, TypeError, AttributeError, OverflowError):
@@ -836,7 +836,7 @@ def tx_realtime(code: str) -> dict:
     Tencent quote fields for A-shares (approximate mapping):
       [0]=market, [1]=name, [2]=code, [3]=price, [4]=prev_close,
       [5]=open, [6]=volume, [31]=change%, [33]=high, [34]=low,
-      [39]=PE(dynamic), [43]=market_cap(亿), [45]=PB, [51]=PE(TTM)
+      [39]=PE(TTM), [44]=market_cap(亿), [46]=PB, [52]=PE(dynamic)
     """
     prefix = _tx_market_prefix(code)
     try:
@@ -868,9 +868,9 @@ def tx_realtime(code: str) -> dict:
             "name": str(fields[1]) if len(fields) > 1 else code,
             "price": _f(3),
             "previous_close": _f(4),
-            # field[44] = 总市值(亿), field[46] = PB, field[52] = PE(TTM)
+            # field[44] = 总市值(亿), field[46] = PB, field[39] = PE(TTM)
             "market_cap": _f(44) * 1e8 if _f(44) else None,
-            "pe_ttm": _f(52),
+            "pe_ttm": _f(39),
             "pb": _f(46),
         }
     except Exception:

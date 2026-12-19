@@ -2,11 +2,15 @@
 import { computed } from 'vue'
 const props = defineProps({ evidence: { type: Object, required: true } })
 const warnings = computed(() => props.evidence.snapshots.filter(s => s.warnings.length).length)
+const legacy = computed(() => !props.evidence.version && props.evidence.snapshots.some(
+  s => ['股票行情', '估值', '行业', '机构研报', '龙虎榜'].includes(s.label)
+))
 const states = { live: '本次采集', memory: '本地缓存', redis: '共享缓存', stale: '过期缓存', missing: '无数据' }
 const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' })
 </script>
 
 <template>
+  <p v-if="legacy" class="warn">旧版报告可能将动态市盈率标为滚动市盈率，行业增速及市场规模来自预设值。请重新查询后再引用。</p>
   <details class="evidence">
     <summary>数据依据 · {{ evidence.snapshots.length }} 项
       <span v-if="warnings">{{ warnings }} 项需留意</span>

@@ -238,6 +238,7 @@ def get_market_data(ticker: str) -> dict[str, Any]:
         "涨跌幅%": snap.daily_change_pct,
         "PE(TTM)": snap.pe_ttm,
         "PB": snap.pb,
+        "PB口径": "行情源市净率，不参与 PB(MRQ) 历史分位计算",
         "数据点数": snap.data_points,
     }
 
@@ -247,6 +248,15 @@ def get_financials(ticker: str) -> dict[str, Any]:
     """获取 A 股财务数据。返回 ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率、分红记录。"""
     fin = fetch_financials(ticker)
     fh = fin.get("financial_health", {})
+    annual_yield = None
+    quote_date = None
+    if fin.get("cash_total") is not None:
+        from backend.app.services.fetchers.utils import em_realtime
+        quote = em_realtime(ticker)
+        cap = quote.get("market_cap")
+        quote_date = (quote.get("as_of") or "")[:10]
+        if cap and cap > 0 and quote_date:
+            annual_yield = round(fin["cash_total"] / cap * 100, 2)
     return {
         "报告期": fin.get("report_date"),
         "ROE(%)": fin.get("roe"),
@@ -261,7 +271,10 @@ def get_financials(ticker: str) -> dict[str, Any]:
         "流动比率": fh.get("current_ratio"),
         "速动比率": fh.get("quick_ratio"),
         "ROIC(%)": fh.get("roic"),
-        "股息率(%)": (fin.get("dividend_yields") or [None])[-1],
+        "股息率(%)": annual_yield,
+        "股息率口径": f"{fin['cash_year']}自然年现金分红总额 / {quote_date}总市值" if annual_yield is not None else None,
+        "速动比率口径": "（流动资产－存货）/ 流动负债",
+        "提示": "缺少统一口径的投入资本，ROIC 未计算" if fh.get("roic") is None else None,
         "年度分红(亿元)": fin.get("dividend_amounts"),
     }
 
@@ -272,13 +285,17 @@ def get_valuation(ticker: str) -> dict[str, Any]:
     val = fetch_valuation(ticker)
     return {
         "提示": val.get("warning"), "报价来源": val.get("source"), "行情时间": val.get("as_of"),
-        "PE(TTM)": val.get("pe_ttm"),
-        "PB": val.get("pb"),
+        "PE(TTM)": round(val["pe_ttm"], 2) if val.get("pe_ttm") is not None else None,
+        ("PB(MRQ)" if val.get("pb_basis") else "PB"): round(val["pb"], 2) if val.get("pb") is not None else None,
+        "样本起日": val.get("period_start"), "样本交易日": val.get("sample_count"),
+        "PE有效数": val.get("pe_count"), "PB有效数": val.get("pb_count"),
+        "分位口径": "近五年正值样本中低于当日值的比例，市净率按 MRQ 计算" if val.get("pb_basis") else None,
         "PE_5年最低": val.get("pe_5y_min"),
         "PE_5年最高": val.get("pe_5y_max"),
         "PE_5年中位": val.get("pe_5y_median"),
         "PE_当前分位(%)": val.get("pe_historical_percentile"),
         "PB_5年最低": val.get("pb_5y_min"),
+        "PB_5年中位": val.get("pb_5y_median"),
         "PB_5年最高": val.get("pb_5y_max"),
         "PB_当前分位(%)": val.get("pb_historical_percentile"),
     }
@@ -286,13 +303,15 @@ def get_valuation(ticker: str) -> dict[str, Any]:
 
 @tool
 def get_industry(ticker: str) -> dict[str, Any]:
-    """获取行业分类和景气度。返回行业名称、生命周期、增速、市值排名。"""
+    """获取行业分类和景气度。返回行业名称、同行样本数、市值排名和滚动PE。"""
     ind = fetch_industry(ticker)
     return {
         "行业": ind.get("industry_name"),
-        "生命周期": ind.get("industry_lifecycle"),
-        "行业增速": ind.get("industry_growth"),
-        "TAM": ind.get("industry_tam"),
+        "提示": ind.get("warning"),
+        "行业截面日期": ind.get("as_of"),
+        "统计口径": "东方财富同日行业样本，按总市值排名，PE仅统计正值TTM",
+        "行业PE样本数": ind.get("pe_sample_count"),
+        "行业PE中位数": ind.get("industry_pe_median"),
         "行业内市值排名": ind.get("industry_rank_by_mcap"),
         "行业内公司数": ind.get("industry_company_count"),
         "行业PE均值": ind.get("industry_pe_avg"),
@@ -351,26 +370,30 @@ def get_research(ticker: str) -> dict[str, Any]:
     ef = res.get("earnings_forecast", {})
     return {
         "覆盖券商数": len({r["institution"] for r in res["reports"] if r["institution"]}) if res.get("reports_available") else None,
-        "共识评级": rs.get("consensus") if rs.get("total") else None,
-        "买入/增持/中性/减持/卖出": f"{rs.get('buy',0)}/{rs.get('overweight',0)}/{rs.get('hold',0)}/{rs.get('underweight',0)}/{rs.get('sell',0)}" if res.get("reports_available") else None,
-        "盈利预测": {
-            "年度": ef.get("预测年度"),
-            "分析师数": ef.get("分析师数量"),
-            "EPS均值(元)": ef.get("EPS预测均值(元)"),
-            "EPS范围": f"{ef.get('EPS预测最小值')} ~ {ef.get('EPS预测最大值')}",
-        },
+        "提示": res.get("warning"),
+        "研报口径": "近一年最新20篇内的最常见评级，每家机构仅取最新有效年度EPS预测",
+        "报告数": rs.get("total"),
+        "最近报告日期": res["reports"][0]["date"] if res.get("reports") else None,
+        "共识评级": rs.get("consensus"),
+        "评级分布": rs.get("distribution"),
+        "盈利预测": ef or None,
+        "预测年度": ef.get("预测年度"),
+        "预测机构数": ef.get("预测机构数"),
+        "EPS均值(元)": ef.get("EPS预测均值(元)"),
     }
 
 
 @tool
 def get_lhb_data(ticker: str) -> dict[str, Any]:
-    """获取龙虎榜数据。返回近30日上榜次数、机构vs游资买卖金额比例。"""
+    """获取龙虎榜数据。返回近30个自然日上榜天数及最近一次上榜日期。"""
     lhb = fetch_lhb(ticker)
     if not lhb or lhb.get("_status") == "failed":
         return {"error": "龙虎榜数据不可用"}
     return {
         "近30日上榜次数": len(lhb.get("appearances", [])),
-        "博弈格局": lhb.get("inst_vs_youzi", {}),
+        "最近上榜日期": lhb.get("last"),
+        "统计截止日": lhb.get("end"),
+        "统计口径": "近30个自然日按上榜日期去重，不推断机构或游资比例",
     }
 
 
@@ -587,7 +610,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_industry",
-            "description": "获取行业分类、生命周期、景气度增速、市值排名",
+            "description": "获取行业分类、同行公司数、市值排名及滚动PE均值和中位数，不提供行业增速或市场规模",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
@@ -635,7 +658,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_lhb_data",
-            "description": "获取龙虎榜数据：近30日上榜次数、机构vs游资买卖金额比例。用于判断谁在主导交易。",
+            "description": "获取龙虎榜数据：近30个自然日上榜天数及最近一次上榜日期。",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
