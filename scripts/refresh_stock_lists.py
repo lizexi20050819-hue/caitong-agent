@@ -1,9 +1,8 @@
 """Refresh data/stock_list.json & data/fund_list.json from Sina.
 
 Run periodically (e.g. weekly via scheduled task) so name→code resolution
-stays current even when the live API is unreachable at runtime. Runtime
-fetchers also refresh these caches on successful live fetches — this script
-exists for offline/定时 refresh.
+stays current even when the live API is unreachable at runtime. Interactive
+requests read these files locally and never download the full directory.
 
 Usage:
     python scripts/refresh_stock_lists.py

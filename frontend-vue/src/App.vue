@@ -20,7 +20,11 @@ const error = ref('')
 const canSend = computed(() => input.value.trim().length > 0 && !loading.value)
 
 const statusLabel = computed(() => {
-  if (loading.value) return progress.value
+  if (loading.value) {
+    if (!activeRun.value) return progress.value
+    const state = messages.value.at(-1)?.content ? progress.value : '已等待'
+    return `${state} ${elapsed.value} 秒`
+  }
   if (!activeConversationId.value) return '新对话'
   if (activeConversationStatus.value === 'cancelled') return '已取消'
   if (activeConversationStatus.value === 'timeout') return '已超时'
@@ -124,6 +128,12 @@ function handleSSEEvent(eventType, data, msgIndex) {
   if (!msg) return
 
   switch (eventType) {
+    case 'running':
+      progress.value = '正在读取对话'
+      break
+    case 'progress':
+      progress.value = data.message + '…'
+      break
     case 'plan':
     case 'reasoning':
     case 'tool_result':
@@ -157,11 +167,14 @@ function handleSSEEvent(eventType, data, msgIndex) {
 
 const activeRun = ref('')
 const progress = ref('')
+const elapsed = ref(0)
+let elapsedTimer
 const stopping = ref(false)
 let connection
 const storedId = 'caitong.conversation'
 
 function background() {
+  clearInterval(elapsedTimer)
   connection?.abort()
   connection = null
   activeRun.value = ''
@@ -185,6 +198,12 @@ async function follow(runId) {
   activeRun.value = runId
   loading.value = true
   progress.value = '排队中…'
+  const opened = Date.now()
+  elapsed.value = 0
+  clearInterval(elapsedTimer)
+  elapsedTimer = setInterval(() => {
+    elapsed.value = Math.floor((Date.now() - opened) / 1000)
+  }, 1000)
   const controller = new AbortController()
   connection = controller
   const cursor = { value: 0 }
@@ -192,24 +211,29 @@ async function follow(runId) {
   messages.value.push({ role: 'assistant', content: '', thinking: [], toolsUsed: [] })
   let failures = 0
   while (!controller.signal.aborted) {
+    const attempt = new AbortController()
+    const stop = () => attempt.abort()
+    controller.signal.addEventListener('abort', stop, { once: true })
+    const connectTimer = setTimeout(stop, 20000)
     try {
       const response = await fetch(API_BASE + '/api/runs/' + runId + '/events?after=' + cursor.value, {
-        credentials: 'include', signal: controller.signal,
+        credentials: 'include', signal: attempt.signal,
       })
+      clearTimeout(connectTimer)
       if (!response.ok) {
         if (response.status === 404) failures = 5
         throw new Error('无法获取任务进度')
       }
-      if (cursor.value) progress.value = '分析中…'
+      if (cursor.value) progress.value = '已恢复连接，等待下一步…'
       await readEvents(response, cursor, (kind, data) => {
         if (controller.signal.aborted) return
         failures = 0
-        progress.value = '分析中…'
         handleSSEEvent(kind, data, index)
       })
       break
     } catch (err) {
       if (controller.signal.aborted) return
+      clearTimeout(connectTimer)
       if (++failures > 5) {
         messages.value.splice(index, 1)
         error.value = '暂时无法连接。再次打开这条对话即可查看任务状态。'
@@ -218,9 +242,13 @@ async function follow(runId) {
       }
       progress.value = '重新连接…'
       await new Promise(resolve => setTimeout(resolve, Math.min(5000, 500 * 2 ** failures)))
+    } finally {
+      clearTimeout(connectTimer)
+      controller.signal.removeEventListener('abort', stop)
     }
   }
   if (connection === controller) {
+    clearInterval(elapsedTimer)
     activeRun.value = ''
     connection = null
   }
@@ -275,6 +303,7 @@ function changeAccount() {
 let refreshTimer
 onUnmounted(() => {
   clearInterval(refreshTimer)
+  clearInterval(elapsedTimer)
   connection?.abort()
 })
 
@@ -376,7 +405,10 @@ onMounted(async () => {
 
         <article v-for="(message, index) in messages" :key="index" class="message" :class="message.role">
           <div class="message-role">{{ message.role === 'user' ? '你' : 'Agent' }}</div>
-          <p v-if="message.role === 'assistant' && !message.content && loading" class="message-content">{{ progress }}</p>
+          <p v-if="message.role === 'assistant' && !message.content && loading" class="message-content">
+            {{ progress }}
+            <small v-if="elapsed >= 15">可以切换到后台运行，稍后从历史对话查看结果。</small>
+          </p>
           <MarkdownContent
             v-else-if="message.role === 'assistant'"
             class="message-content"

@@ -667,12 +667,18 @@ async def _execute_tools_async(
             if name in evidence.LABELS:
                 code = evidence.security_code(name, args)
                 args = {"code" if name.startswith("get_etf") else "ticker": code}
-            if hasattr(fn, "ainvoke"):
-                result = await fn.ainvoke(args)
-            elif hasattr(fn, "invoke"):
-                result = await asyncio.to_thread(fn.invoke, args)
-            else:
-                result = await asyncio.to_thread(fn, **args)
+            # Bound each external tool independently so a slow source does not
+            # hold up all parallel results. The overall run has its own deadline.
+            async with asyncio.timeout(6 if name == "resolve_stock_code" else 35):
+                if hasattr(fn, "ainvoke"):
+                    result = await fn.ainvoke(args)
+                elif hasattr(fn, "invoke"):
+                    result = await asyncio.to_thread(fn.invoke, args)
+                else:
+                    result = await asyncio.to_thread(fn, **args)
+        except TimeoutError:
+            logger.warning("Tool timed out: %s", name)
+            result = {"error": "证券查询超时，请提供六位代码" if name == "resolve_stock_code" else "数据查询超时"}
         except Exception:
             logger.warning("Tool failed: %s", name, exc_info=True)
             result = {"error": "工具调用失败，请检查参数和证券代码" if fn else "未知工具"}
@@ -996,6 +1002,7 @@ async def _run_chat_loop_stream(
     # ── Plan ──
     plan_hint = ""
     if _needs_plan(messages):
+        yield _sse_event("progress", {"message": "正在制定分析计划"})
         plan_steps, plan_hint = await _create_plan(messages)
         thinking.extend(plan_steps)
         for step in plan_steps:
@@ -1011,7 +1018,13 @@ async def _run_chat_loop_stream(
                 hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
 
+        yield _sse_event("progress", {"message": "正在整理数据和分析思路" if round_i else "正在选择数据来源"})
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        calls = response["choices"][0]["message"].get("tool_calls") or []
+        if calls:
+            labels = {**evidence.LABELS, "resolve_stock_code": "证券代码", "role_play_investor": "投资人评审"}
+            names = dict.fromkeys(labels.get(tc["function"]["name"], "相关资料") for tc in calls)
+            yield _sse_event("progress", {"message": "正在查询" + "、".join(names)})
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
@@ -1044,6 +1057,7 @@ async def _run_chat_loop_stream(
         {"role": "assistant", "content": draft},
         {"role": "user", "content": _VERIFY_INSTRUCTION},
     ]
+    yield _sse_event("progress", {"message": "正在核对草稿并生成报告"})
     parts = []
     stopped = False
     async for chunk in async_stream_llm(verification, tools=None):

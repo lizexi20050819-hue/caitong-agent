@@ -1,11 +1,14 @@
 // The cursor advances only after a complete SSE frame was delivered to the page.
-export async function readEvents(response, cursor, handle) {
+export async function readEvents(response, cursor, handle, idleMs = 35000) {
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
   try {
     while (true) {
-      const { value, done } = await reader.read()
+      // The server sends a heartbeat every 12s. A silent proxy must not
+      // leave the page waiting indefinitely for the next chunk.
+      const timer = setTimeout(() => reader.cancel().catch(() => {}), idleMs)
+      const { value, done } = await reader.read().finally(() => clearTimeout(timer))
       if (done) throw new Error('分析连接中断')
       buffer += decoder.decode(value, { stream: true })
       buffer = buffer.replaceAll('\r\n', '\n')

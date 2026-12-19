@@ -22,66 +22,10 @@ from backend.app.services.fetchers import (
     fetch_valuation,
 )
 from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
-from backend.app.services.fetchers.utils import em_stock_name, to_num
+from backend.app.services.fetchers.utils import to_num
 from backend.app.services.llm import complete_async, load_config
 from backend.app.services.market_data import fetch_market_data
-
-# Cache for stock + fund name → code mapping (loaded once each)
-_stock_map: dict[str, str] | None = None           # name → code
-_stock_map_rev: dict[str, str] | None = None       # code → name (O(1) reverse lookup)
-_fund_map: dict[str, list[dict]] | None = None     # name → [{code, name, type}]
-_fund_map_rev: dict[str, dict] | None = None       # code → {code, name, type}
-
-
-def _load_stock_map() -> dict[str, str]:
-    """Load 5000+ A-share stock name→code from eastmoney (cached)."""
-    global _stock_map, _stock_map_rev
-    if _stock_map is not None:
-        return _stock_map
-    try:
-        from backend.app.services.fetchers.utils import em_stock_map
-        _stock_map = em_stock_map()
-    except Exception:
-        _stock_map = {}
-    # Build O(1) reverse index: code → name
-    _stock_map_rev = {v: k for k, v in _stock_map.items()}
-    return _stock_map
-
-
-def _load_fund_map() -> dict[str, list[dict]]:
-    """Load fund name→[{code, name, type}] from eastmoney (cached)."""
-    global _fund_map, _fund_map_rev
-    if _fund_map is not None:
-        return _fund_map
-    try:
-        from backend.app.services.fetchers.utils import em_fund_map
-        _fund_map = em_fund_map()
-    except Exception:
-        _fund_map = {}
-    # Build O(1) reverse index: code → fund info
-    _fund_map_rev = {}
-    for entries in _fund_map.values():
-        for entry in entries:
-            _fund_map_rev[entry["code"]] = entry
-    return _fund_map
-
-
-def _search_map(name: str, mapping: dict, kind: str) -> list[dict]:
-    """Search a name→value(s) mapping by substring match only."""
-    matches = []
-    for entry_name, value in mapping.items():
-        if name in entry_name:
-            if isinstance(value, list):
-                for v in value:
-                    matches.append({**v, "security_type": kind})
-            else:
-                matches.append({"code": value, "name": entry_name, "security_type": kind})
-    return matches
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  CODE LOOKUP — find stock or fund code from name
-# ═══════════════════════════════════════════════════════════════════════════
+from backend.app.services.security_lookup import resolve
 
 @tool
 def resolve_stock_code(name: str) -> dict[str, Any]:
@@ -96,110 +40,7 @@ def resolve_stock_code(name: str) -> dict[str, Any]:
     Args:
         name: 股票/基金名称或简称，如"贵州茅台"、"茅台"、"沪深300ETF"、"510300"
     """
-    name = name.strip()
-
-    # If user typed a 6-digit code directly, check what it is
-    if name.isdigit() and len(name) == 6:
-        return _lookup_by_code(name)
-
-    # Search stocks first, then funds
-    stock_map = _load_stock_map()
-    fund_map = _load_fund_map()
-
-    stock_matches = _search_map(name, stock_map, "stock") if stock_map else []
-    fund_matches = _search_map(name, fund_map, "fund") if fund_map else []
-
-    # De-duplicate fund matches (same code appearing under different share classes)
-    seen_codes = set()
-    unique_funds = []
-    for m in fund_matches:
-        if m["code"] not in seen_codes:
-            seen_codes.add(m["code"])
-            unique_funds.append(m)
-    fund_matches = unique_funds
-
-    all_matches = stock_matches + fund_matches
-
-    # Sort: stocks first, then ETFs (51/56/58 prefix), then other funds
-    def _sort_key(m: dict) -> int:
-        code = m.get("code", "")
-        if m.get("security_type") == "stock":
-            return 0
-        if code[:2] in ("51", "56", "58"):  # exchange-traded ETF
-            return 1
-        return 2  # OTC fund / feeder fund
-
-    all_matches.sort(key=_sort_key)
-    # Deduplicate codes (keep first = highest priority)
-    seen = set()
-    unique = []
-    for m in all_matches:
-        if m["code"] not in seen:
-            seen.add(m["code"])
-            unique.append(m)
-
-    if not unique:
-        return {
-            "error": f"未找到 '{name}'。请确认名称，或直接输入 6 位代码。",
-            "hint": "如果是 ETF 请说完整名称，如'沪深300ETF'",
-        }
-
-    # Exact name match gets priority
-    exact = [m for m in unique if m["name"] == name]
-    if exact:
-        return {"matched": exact[0], "candidates": unique[:10]}
-
-    return {
-        "matched": unique[0] if len(unique) == 1 else None,
-        "candidates": unique[:15],
-        "hint": "有多个匹配，请选一个。ETF 是 51/56/58 开头的代码。" if len(unique) > 1 else None,
-    }
-
-
-def _lookup_by_code(code: str) -> dict[str, Any]:
-    """Check whether a 6-digit code is a stock or fund. O(1) via reverse index."""
-    _load_stock_map()   # ensure cache + reverse index built
-    _load_fund_map()
-
-    # O(1) reverse lookup
-    if _stock_map_rev and code in _stock_map_rev:
-        return {
-            "matched": {"code": code, "name": _stock_map_rev[code], "security_type": "stock"},
-            "note": "该代码为个股",
-        }
-
-    if _fund_map_rev and code in _fund_map_rev:
-        entry = _fund_map_rev[code]
-        return {
-            "matched": {"code": code, "name": entry["name"],
-                        "type": entry.get("type"), "security_type": "fund"},
-            "note": f"该代码为{entry.get('type', '基金')}",
-        }
-
-    # Not in local cache — try live API via Tencent (handles both stocks and ETFs)
-    try:
-        name = em_stock_name(code)  # push2 → Tencent fallback, works for ETFs too
-        if name and name != code:
-            # Determine type by code prefix
-            is_fund = code[:2] in ("51", "56", "58") or code[:3] == "159"
-            sec_type = "fund" if is_fund else "stock"
-            # Cache the result
-            if sec_type == "stock":
-                if _stock_map_rev is not None:
-                    _stock_map_rev[code] = name
-                if _stock_map is not None:
-                    _stock_map[name] = code
-            return {
-                "matched": {"code": code, "name": name, "security_type": sec_type},
-                "note": f"通过实时 API 确认为{'基金' if is_fund else '个股'}",
-            }
-    except Exception:
-        pass
-
-    return {
-        "matched": {"code": code, "name": code, "security_type": "unknown"},
-        "note": "未在个股和基金表中找到该代码，可能是新股/新基金或代码有误",
-    }
+    return resolve(name)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -27,3 +27,21 @@ test('a gap keeps the last committed cursor', async () => {
   await assert.rejects(readEvents(response('id: 3\nevent: done\ndata: {}\n\n'), cursor, () => {}), /不连续/)
   assert.equal(cursor.value, 1)
 })
+
+test('a silent stream after a progress update is cancelled and can resume', async () => {
+  let cancelled = false
+  const silent = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('id: 1\nevent: progress\ndata: {"message":"正在查询证券代码"}\n\n'))
+    },
+    cancel() { cancelled = true },
+  }))
+  const cursor = { value: 0 }
+  const seen = []
+  const handle = kind => seen.push(kind)
+  await assert.rejects(readEvents(silent, cursor, handle, 20), /连接中断/)
+  assert.equal(cancelled, true)
+  assert.equal(cursor.value, 1)
+  await readEvents(response('id: 2\nevent: done\ndata: {}\n\n'), cursor, handle)
+  assert.deepEqual(seen, ['progress', 'done'])
+})

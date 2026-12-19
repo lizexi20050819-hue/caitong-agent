@@ -58,7 +58,7 @@ def capture(name, code, result, trace):
         return result
     result = clean(result) if isinstance(result, dict) else {}
     notes = []
-    if result.get("error"):
+    if result.get("error") and result["error"] != "数据查询超时":
         result = {"error": "该维度暂不可用" if code else "证券代码或市场无效，请重新确认"}
     if result.get("提示"):
         notes.append(str(result["提示"])[:160])
