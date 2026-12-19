@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import MarkdownContent from './components/MarkdownContent.vue'
 import { readEvents } from './utils/runStream.js'
 import Account from './components/Account.vue'
+import ReportEvidence from './components/ReportEvidence.vue'
 import AgentSteps from './components/AgentSteps.vue'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || ''
@@ -86,6 +87,7 @@ async function loadConversation(conversationId) {
     messages.value = (data.messages || []).map((message) => ({
       role: message.role,
       content: message.content,
+      evidence: message.evidence,
       thinking: [],
       toolsUsed: [],
     }))
@@ -129,10 +131,12 @@ function handleSSEEvent(eventType, data, msgIndex) {
       msg.thinking.push(data.message || data.step || data.text || data.preview || '')
       break
     case 'delta':
+      progress.value = '生成预览，数字待核对…'
       msg.content += data.text || ''
       break
     case 'done':
       msg.content = data.response ?? msg.content
+      msg.evidence = data.evidence
       msg.toolsUsed = data.tools_used || []
       if (data.conversation_id) {
         activeConversationId.value = data.conversation_id
@@ -380,6 +384,7 @@ onMounted(async () => {
           />
           <p v-else class="message-content">{{ message.content }}</p>
 
+          <ReportEvidence v-if="message.evidence?.snapshots?.length" :evidence="message.evidence" />
           <AgentSteps
             v-if="message.thinking?.length"
             :steps="message.thinking"

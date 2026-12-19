@@ -1,0 +1,40 @@
+<script setup>
+import { computed } from 'vue'
+const props = defineProps({ evidence: { type: Object, required: true } })
+const warnings = computed(() => props.evidence.snapshots.filter(s => s.warnings.length).length)
+const states = { live: '本次采集', memory: '本地缓存', redis: '共享缓存', stale: '过期缓存', missing: '无数据' }
+const date = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium' })
+</script>
+
+<template>
+  <details class="evidence">
+    <summary>数据依据 · {{ evidence.snapshots.length }} 项
+      <span v-if="warnings">{{ warnings }} 项需留意</span>
+    </summary>
+    <p>采集时间按北京时间显示，与交易时间、财报截止日分别列示。相同来源和状态显示最早采集时间。</p>
+    <section v-for="(s, i) in evidence.snapshots" :key="i">
+      <strong>{{ s.label }} · {{ s.code }}</strong>
+      <p class="warn" v-for="note in s.warnings" :key="note">{{ note }}</p>
+      <dl>
+        <div v-for="(value, key) in s.fields" :key="key">
+          <dt>{{ key }}</dt><dd>{{ value ?? '暂无数据' }}</dd>
+        </div>
+      </dl>
+      <p v-for="(source, j) in s.sources" :key="j">
+        {{ source.host }} · {{ states[source.state] }}
+        {{ source.fetched ? date.format(source.fetched * 1000) : '' }}
+      </p>
+    </section>
+  </details>
+</template>
+
+<style scoped>
+.evidence { margin-top: 16px; border-top: 1px solid #dce4ec; color: #264968; font-size: 14px; }
+summary { cursor: pointer; padding-top: 12px; font-weight: 600; }
+span, .warn { color: #924400; }
+span { margin-left: 8px; }
+section { border-top: 1px solid #dce4ec; padding: 12px 0; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 10px; }
+dt, p { font-size: 12px; color: #516379; margin: 6px 0; overflow-wrap: anywhere; }
+dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+</style>
