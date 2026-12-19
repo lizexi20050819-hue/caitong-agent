@@ -16,17 +16,17 @@
 
 ---
 
-## 第一阶段部署与迁移
+## 部署与迁移
 
 直接启动 Python 且未配置 `DATABASE_URL` 时使用 SQLite。首次访问时在原库创建新表并导入旧会话，保留旧表。升级前先停写，使用 SQLite 备份工具备份数据库。原表不再接收新消息，恢复旧版程序不会自动同步升级后的写入。
 
 ### 本机 Docker 环境
 
-已配置 PostgreSQL 时，在仓库根目录执行以下命令。服务列表应包含 `postgres`、`backend` 和 `frontend`。
+已配置 PostgreSQL 时，在仓库根目录执行以下命令。服务列表应包含 `postgres`、`redis`、`backend`、`worker` 和 `frontend`。
 
 ```powershell
 docker compose config --services
-docker compose up -d --wait
+docker compose up -d --build --wait
 docker compose ps
 ```
 
@@ -48,6 +48,35 @@ Vue 侧栏提供注册、登录和退出。用户名为 3–32 位英文、数�
 默认每 IP 每分钟 120 次分析相关写请求、10 次登录或注册请求。每日每访客 5 次、每账号 50 次分析，访客另有每 IP 每日 30 次执行请求限制。固定窗口以 UTC 零点重置，同一身份最多并行 2 次，同一对话仅 1 次。已受理的任务即使失败也计入额度。单次最长 900 秒。配置项见 `.env.example`。监控未设置令牌时返回 403。
 
 流式客户端以 `done.response` 为最终正文，`delta` 仅供预览。模型须返回正常停止标识及 `[DONE]`。中断或截断时不保存残缺结论，使用原对话的 `POST /api/chat/{id}/stream` 可重新执行待回答的问题。
+
+## 第二阶段 · 后台分析与恢复
+
+Vue 提交问题后可以选择“后台运行”，从历史列表重新打开即可查看进度。同一标签页刷新后会尝试恢复当前会话。网络断开时，页面从最后收到的完整事件继续读取，最多自动重连 5 次。“取消分析”会终止任务，已发给供应商的请求仍可能产生费用。失败、取消或超时后可以重新生成，重新生成会另计一次额度。访客有未完成任务时请先完成或取消，再登录或注册。
+
+### 运行方式
+
+- 第一次从旧版升级前先检查没有进行中的任务并备份 PostgreSQL。使用上面的 Compose 命令会自动执行迁移 `0002`。Redis 仅在容器网络内开放，启用 AOF。数据库记录任务和事件，Redis 队列仅传递任务 ID。
+- 独立运行时，API 和 Worker 共用 `DATABASE_URL` 和 `REDIS_URL`，升级数据库后另起 `python -m backend.app.worker`。不配置 Redis 时 API 进程直接执行任务，供单进程开发使用。
+- 默认每个 Worker 同时执行 3 个任务（`WORKER_CONCURRENCY`）。`RUN_TIMEOUT_SECONDS` 默认 900 秒，包含排队时间。Worker 每 4 秒核对待处理任务，Redis 丢失队列后会自动补投。运行中丢失心跳超过 45 秒的任务标为失败，避免自动重复调用付费模型。
+- `/ready` 检查数据库。可通过 `docker compose ps` 和 `docker compose logs --tail 50 worker` 排查积压。带 Bearer 令牌的 `GET /api/metrics` 返回最近一次 Worker 快照，多实例时仅展示最近上报的实例。
+
+### 任务接口
+
+请求沿用访客或登录 Cookie。提交时建议传入唯一的 `Idempotency-Key`（最长 128 字符）。同一身份和同一请求重试时复用任务，内容不同返回 409。删除会话会清除关联任务的事件和幂等记录。
+
+| 接口 | 用法 |
+|---|---|
+| `POST /api/runs` | 新对话传 `{"message":"分析贵州茅台"}`，追问再传 `conversation_id`，重试仅传 `conversation_id`。返回 202 和任务信息 |
+| `GET /api/runs/{run_id}` | 返回状态、用量及结束后的结果。状态为 queued、running、succeeded、failed、cancelled 或 timeout |
+| `GET /api/runs/{run_id}/events` | SSE 事件从 1 编号，使用 `?after=序号` 或 `Last-Event-ID` 从下一条继续，两者取较大值 |
+| `POST /api/runs/{run_id}/cancel` | 取消排队或运行中的任务，重复调用返回现有状态 |
+| `GET /api/chat/{conversation_id}` | 恢复历史及 `active_run_id`，有活动任务时可重新订阅 |
+
+`usage` 包含调用次数、输入和输出 token 数、未报告完整用量的调用数 `unreported` 及估算费用 `estimated_cny`。在 `.env` 按实际套餐设置每百万 token 的人民币单价 `LLM_PRICE_INPUT_PER_M` 和 `LLM_PRICE_OUTPUT_PER_M`。默认 2 和 8 仅作示例，未报告用量的调用不计入估算，最终以供应商账单为准。
+
+### 验证
+
+在项目根目录执行 `python -m pytest -q`、`node --test frontend-vue/src/utils/runStream.test.js` 和 `npm --prefix frontend-vue run build`。在独立本机测试环境执行 `python scripts/benchmark_runs.py --port 18764 --runs 24 --clients 8`，端口替换为测试前端端口。脚本用本地规则可直接回复的问题验证排队、幂等重试、事件与历史一致性，最后删除创建的测试会话。测试消耗访客额度，结果仅衡量任务链路，不代表真实投研耗时。
 
 ## 踩坑日志
 
@@ -503,7 +532,7 @@ git pull
 docker compose up -d --build
 ```
 
-更新 `.env` 后执行 `docker compose up -d --wait`，使配置变更生效。
+更新 `.env` 后执行 `docker compose up -d --build --wait`，使配置变更生效。
 
 ### 运维
 
