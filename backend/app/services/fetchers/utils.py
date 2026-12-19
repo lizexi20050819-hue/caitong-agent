@@ -7,16 +7,20 @@ no akshare / baostock dependency.
 from __future__ import annotations
 
 import logging
+import math
+import re
 import os
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 import pandas as pd
 import requests
 
-from backend.app.services.fetchers.cache import CACHE, breaker_for, make_key
+from backend.app.services.fetchers.cache import breaker_for, make_key
+from backend.app.services import feed_cache
+from backend.app.services.feed_cache import CN
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +77,7 @@ EM_UT = "fa5fd1943c7b386f172d6893dbfba10b"
 # push2 field → description (common subset)
 EM_FIELDS_SNAPSHOT = "f2,f3,f12,f14,f20,f21,f43,f44,f45,f57,f58,f116,f162,f167,f170"
 # f2=new price, f3=change%, f12=code, f14=name, f20=mkt cap, f21=circ mkt cap,
-# f43=latest, f44=high, f45=low(pre close?), f57=code, f58=name,
+# f43=latest, f44=high, f45=low, f60=previous close, f57=code, f58=name,
 # f116=total mkt cap, f162=pe_ttm, f167=pb, f170=volume ratio
 
 
@@ -96,7 +100,7 @@ def to_num(value: Any) -> float | None:
         return None
     try:
         v = float(str(value).replace(",", "").replace("%", "").strip())
-        if pd.isna(v):
+        if not math.isfinite(v):
             return None
         return round(v, 4)
     except (ValueError, TypeError):
@@ -141,19 +145,19 @@ def normalize_code(ticker: str) -> str:
 def eastmoney_secid(code: str) -> str:
     """Build eastmoney secid: market.code where market is 1=SH, 0=SZ."""
     c = normalize_code(code)
-    market = "1" if c.startswith(("5", "6", "9")) else "0"
+    market = "1" if c.startswith(("5", "6", "9")) and not c.startswith("92") else "0"
     return f"{market}.{c}"
 
 
 # ── date helpers ─────────────────────────────────────────────────────────────
 
-_TODAY = date.today()
-_YEAR = _TODAY.year
+def today():
+    return datetime.now(CN).date()
 
 
 def recent_years(n: int = 6) -> list[int]:
     """Last n fiscal years."""
-    end = _YEAR - 1
+    end = today().year - 1
     return list(range(end - n + 1, end + 1))
 
 
@@ -207,6 +211,10 @@ def ttl_for_url(url: str) -> float:
     if "market_center" in u or "gethqnode" in u:
         return _TTL_UNIVERSE
     if "/stock/get" in u or "minute/query" in u or "quote" in u:
+        now = datetime.now(CN)
+        minute = now.hour * 60 + now.minute
+        if now.weekday() >= 5 or minute < 550 or minute > 930:
+            return 60
         return _TTL_REALTIME
     return _TTL_DEFAULT
 
@@ -236,9 +244,12 @@ def _request_json(
     ttl = ttl_for_url(url) if ttl is None else ttl
     key = ("http", source, method, url, make_key(params or {}, json_body or {}))
 
-    hit, cached = CACHE.get(key)
-    if hit:
-        return cached
+    return feed_cache.fetch((key, ttl, require_status_200, make_key(headers or {})), source, ttl,
+                            lambda: _network(method, url, params, json_body, headers,
+                                             timeout, require_status_200, source))
+
+
+def _network(method, url, params, json_body, headers, timeout, require_status_200, source):
 
     breaker = breaker_for(source)
     if not breaker.allow():
@@ -290,8 +301,6 @@ def _request_json(
         return None
 
     breaker.record_success()
-    if data is not None:
-        CACHE.set(key, data, ttl)
     return data
 
 
@@ -333,7 +342,7 @@ def em_kline(
     klt_map = {"d": "101", "w": "102", "m": "103"}
     klt = klt_map.get(freq, "101")
 
-    end = _TODAY
+    end = today()
     start = end - timedelta(days=days + 30)
 
     params = {
@@ -353,7 +362,7 @@ def em_kline(
     df = _empty_history()
     if resp is not None:
         data = resp.get("data")
-        if data is not None:
+        if data is not None and str(data.get("code", code)) == code:
             klines = data.get("klines") or []
             if klines:
                 rows = [line.split(",") for line in klines]
@@ -372,6 +381,9 @@ def em_kline(
     # Fallback to Tencent if eastmoney returned empty
     if df.empty:
         df = tx_kline(code, days=days, freq=freq, fqt=fqt)
+        df.attrs["source"] = "腾讯财经"
+    else:
+        df.attrs["source"] = "东方财富"
     return df
 
 
@@ -384,36 +396,66 @@ def em_realtime(code: str) -> dict:
     # Try eastmoney first
     try:
         secid = eastmoney_secid(code)
-        fields = "f57,f58,f43,f44,f45,f116,f162,f167"
+        fields = "f57,f58,f43,f59,f60,f86,f116,f162,f167"
         params = {"secid": secid, "fields": fields, "ut": EM_UT}
         resp = _em_get(f"{EM_PUSH2}/stock/get", params=params)
         data = (resp or {}).get("data") or {}
+        if data.get("f57") and str(data["f57"]) != code:
+            raise ValueError("证券代码不匹配")
+        scale = price_scale(data, code)
         result = {
+            "source": "东方财富", "as_of": quote_time(data.get("f86")),
             "name": data.get("f58", code),
-            "price": _em_parse_num(data.get("f43"), divisor=100.0),
-            "previous_close": _em_parse_num(data.get("f45"), divisor=100.0),
+            "price": _em_parse_num(data.get("f43"), divisor=scale),
+            "previous_close": _em_parse_num(data.get("f60"), divisor=scale),
             "market_cap": to_num(data.get("f116")),
             "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f162"))),
             "pb": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f167"))),
         }
-        # If we got a price, eastmoney worked — return it
-        if result.get("price"):
-            return result
-    except Exception:
-        pass
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        result = {}
 
-    # Fallback to Tencent
     tx = tx_realtime(code)
-    if tx and tx.get("price"):
-        return tx
-    return result or tx or {}
+    quotes = [q for q in (result, tx) if q and 0 < (q.get("price") or 0) < 1e6
+              and (not q.get("as_of") or q["as_of"] <= datetime.now(CN).isoformat())]
+    if not quotes:
+        return {}
+    quotes.sort(key=lambda q: q.get("as_of") or "", reverse=True)
+    best = quotes[0]
+    if len(quotes) == 2:
+        other = quotes[1]
+        if abs(other["price"] / best["price"] - 1) > .01:
+            best["warning"] = f'两源价格差异超过 1%，{other["source"]}报价 {other["price"]} 元，需复核'
+            if not best.get("as_of") or best.get("as_of") == other.get("as_of"):
+                return {"warning": best["warning"]}
+    return best
+
+
+def price_scale(data, code):
+    digits = int(data.get("f59", 3 if code.startswith(("15", "51", "56", "58")) else 2))
+    if digits not in (2, 3, 4):
+        raise ValueError("异常价格精度")
+    return 10 ** digits
+
+
+def quote_time(raw):
+    if not raw:
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{14}", str(raw)):
+            return datetime.strptime(str(raw), "%Y%m%d%H%M%S").replace(tzinfo=CN).isoformat()
+        return datetime.fromtimestamp(int(raw), CN).isoformat()
+    except (ValueError, OSError, OverflowError, TypeError):
+        return None
 
 
 def _em_parse_num(raw, divisor: float = 1.0) -> float | None:
     """Parse eastmoney scaled number."""
     try:
         v = float(raw)
-        if divisor != 1.0 and v > 10000:
+        if not math.isfinite(v):
+            return None
+        if divisor != 1.0:
             v = v / divisor
         return round(v, 4)
     except (TypeError, ValueError):
@@ -722,6 +764,8 @@ _TX_HEADERS = {
 def _tx_market_prefix(code: str) -> str:
     """Return Tencent market prefix: sh for Shanghai, sz for Shenzhen."""
     c = normalize_code(code)
+    if c.startswith(("4", "8", "92")):
+        return "bj"
     return "sh" if c.startswith(("5", "6", "9")) else "sz"
 
 
@@ -809,7 +853,7 @@ def tx_realtime(code: str) -> dict:
         qt = stock_data.get("qt", {}) or stock_data
         fields = qt.get(f"{prefix}{code}", []) if isinstance(qt, dict) else []
 
-        if not fields or len(fields) < 40:
+        if not fields or len(fields) < 40 or str(fields[2]) != code:
             return {}
 
         def _f(i, div=1.0):
@@ -820,6 +864,7 @@ def tx_realtime(code: str) -> dict:
                 return None
 
         return {
+            "source": "腾讯财经", "as_of": quote_time(fields[30]),
             "name": str(fields[1]) if len(fields) > 1 else code,
             "price": _f(3),
             "previous_close": _f(4),

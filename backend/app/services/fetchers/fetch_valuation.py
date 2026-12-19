@@ -88,6 +88,7 @@ def _fill_em_pe_pb(out: dict, code: str) -> None:
 
         # Get current PE/PB from realtime snapshot (reliable)
         rt = em_realtime(code)
+        out.update({key: rt.get(key) for key in ("as_of", "warning", "source")})
         pe_raw = rt.get("pe_ttm")
         pb_raw = rt.get("pb")
         if pe_raw and pe_raw > 0:

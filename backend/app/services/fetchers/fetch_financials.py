@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any
 
 from backend.app.services.fetchers.utils import (
-    _em_get, EM_DATACENTER, normalize_code, safe_fetch, to_num, to_yi,
+    _em_get, EM_DATACENTER, normalize_code, safe_fetch, today, to_num, to_yi,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,28 +54,30 @@ def _fetch(code: str, current_price: float | None) -> dict:
         ]
 
         # Revenue growth (latest year vs prior)
-        if len(rev_history) >= 2 and rev_history[-1] and rev_history[-2] and rev_history[-2] > 0:
+        if (len(rev_history) >= 2 and rev_history[-1] is not None and rev_history[-2]
+                and rev_history[-2] > 0 and int(out["financial_years"][-1]) - int(out["financial_years"][-2]) == 1):
             out["revenue_growth"] = round((rev_history[-1] / rev_history[-2] - 1) * 100, 2)
 
         # Latest income row for margins
         latest_inc = income_rows[-1]
         latest_date = str(latest_inc.get("REPORT_DATE", ""))[:10]
+        out["report_date"] = latest_date
         latest_bal = balance_by_date.get(latest_date, {})
 
         # Net profit margin = net profit / revenue * 100
         revenue = to_num(latest_inc.get("TOTAL_OPERATE_INCOME"))
         net_profit = to_num(latest_inc.get("PARENT_NETPROFIT"))
-        if net_profit and revenue and revenue > 0:
+        if net_profit is not None and revenue and revenue > 0:
             out["net_margin"] = round(net_profit / revenue * 100, 2)
 
         # Gross margin = (revenue - COGS) / revenue * 100
         operate_cost = to_num(latest_inc.get("OPERATE_COST"))
-        if operate_cost and revenue and revenue > 0:
+        if operate_cost is not None and revenue and revenue > 0:
             out["gross_margin"] = round((revenue - operate_cost) / revenue * 100, 2)
 
         # ROE = net profit / shareholders' equity * 100
         equity = to_num(latest_bal.get("TOTAL_EQUITY"))
-        if net_profit and equity and equity > 0:
+        if net_profit is not None and equity and equity > 0:
             out["roe"] = round(net_profit / equity * 100, 2)
 
         # ROE history (using matched balance sheet equity for each year)
@@ -85,20 +87,20 @@ def _fetch(code: str, current_price: float | None) -> dict:
             bal = balance_by_date.get(d, {})
             np = to_num(inc.get("PARENT_NETPROFIT"))
             eq = to_num(bal.get("TOTAL_EQUITY"))
-            if np and eq and eq > 0:
-                roe_history.append(round(np / eq * 100, 2))
+            roe_history.append(round(np / eq * 100, 2) if np is not None and eq and eq > 0 else None)
         if roe_history:
             out["roe_history"] = roe_history
 
         # Financial health from balance sheet
         health: dict[str, Any] = {}
         health["debt_ratio"] = to_num(latest_bal.get("DEBT_ASSET_RATIO"))
-        health["current_ratio"] = to_num(latest_bal.get("CURRENT_RATIO"))
+        assets = to_num(latest_bal.get("TOTAL_CURRENT_ASSETS"))
+        liabilities = to_num(latest_bal.get("TOTAL_CURRENT_LIAB"))
+        health["current_ratio"] = (round(assets / liabilities, 4)
+                                   if assets is not None and liabilities and liabilities > 0 else None)
         health["quick_ratio"] = None  # Not directly available in new API
         health["roa"] = None  # Could compute if needed
-        # ROIC estimate: ROE * (1 - debt_ratio/100)
-        if out.get("roe") and health["debt_ratio"]:
-            health["roic"] = round(out["roe"] * (1 - health["debt_ratio"] / 100), 2)
+        health["roic"] = None  # ROE and leverage alone cannot establish ROIC.
         out["financial_health"] = health
 
     # ── 3. Dividend history from F10 BonusFinancing API ───────────────────
@@ -166,7 +168,13 @@ def _fetch_annual_report(report_name: str, code: str, count: int = 6) -> list[di
     })
     if resp and resp.get("success"):
         rows = (resp.get("result") or {}).get("data") or []
-        # API returned descending, reverse to chronological (oldest first)
-        rows.reverse()
-        return rows
+        annual = {}
+        for row in rows:
+            try:
+                period = date.fromisoformat(str(row.get("REPORT_DATE"))[:10])
+            except ValueError:
+                continue
+            if (period.month, period.day) == (12, 31) and period < today() and str(row.get("SECURITY_CODE", code)) == code:
+                annual.setdefault(period, row)
+        return [annual[p] for p in sorted(annual)[-count:]]
     return []

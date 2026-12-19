@@ -50,6 +50,7 @@ def _fetch(code: str) -> dict:
                 "eps_2028": to_num(item.get("EPS_2028") or item.get("FORECAST_EPS3")),
             })
     out["reports"] = reports
+    out["reports_available"] = bool(resp and resp.get("success"))
 
     # ── 评级统计 ──────────────────────────────────────────────────────────
     summary = {"buy": 0, "overweight": 0, "hold": 0, "underweight": 0, "sell": 0, "total": len(reports)}

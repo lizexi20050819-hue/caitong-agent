@@ -262,5 +262,10 @@ def test_open_circuit_skips_network_entirely(monkeypatch):
         ("https://example.com/whatever", utils._TTL_DEFAULT),
     ],
 )
-def test_ttl_policy_matches_endpoint_semantics(url, expected):
+def test_ttl_policy_matches_endpoint_semantics(url, expected, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 12, 18, 10)
+    monkeypatch.setattr(utils, "datetime", clock)
     assert utils.ttl_for_url(url) == expected

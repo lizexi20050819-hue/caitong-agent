@@ -53,10 +53,10 @@ def test_parse_sina_flow_rows_main_is_super_plus_large():
     assert records[0]["日期"] == "2026-08-10"
 
 
-def test_parse_sina_flow_rows_missing_fields_are_zero():
+def test_parse_sina_flow_rows_missing_fields_are_unknown():
     records = _parse_sina_flow_rows([{"opendate": "2026-08-12"}])
-    assert records[0]["主力净流入(万)"] == 0.0
-    assert records[0]["超大单净流入(万)"] == 0.0
+    assert records[0]["主力净流入(万)"] is None
+    assert records[0]["超大单净流入(万)"] is None
 
 
 def test_parse_sina_flow_rows_preserves_order():

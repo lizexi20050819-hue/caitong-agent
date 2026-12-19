@@ -1,6 +1,6 @@
 """A-share market data: eastmoney K-line + real-time snapshot.
 
-All data sourced directly from 东方财富 push2 HTTP APIs.
+Quotes from Eastmoney and Tencent, with dated historical closes as a fallback.
 No baostock / akshare dependency.
 """
 
@@ -42,12 +42,18 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
 
     # 3. derive snapshot
     latest_price = realtime.get("price")
+    source = realtime.get("source")
+    as_of = realtime.get("as_of")
+    warning = realtime.get("warning")
+    previous_close = realtime.get("previous_close")
     if latest_price is None and "Close" in history and not history.empty:
         latest_price = _last_float(history["Close"])
-
-    previous_close = realtime.get("previous_close")
-    if previous_close is None and "Close" in history and len(history) > 1:
         previous_close = _second_last_float(history["Close"])
+        as_of = str(history.index[-1])[:10]
+        source = history.attrs.get("source", "历史行情")
+        warning = "；".join(filter(None, [warning, "仅有历史复权收盘价，不可当作实时行情"]))
+    if previous_close is not None and previous_close <= 0:
+        previous_close = None
 
     daily_change_pct = None
     if latest_price and previous_close and previous_close != 0:
@@ -68,7 +74,7 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
 
     snapshot = MarketSnapshot(
         input_ticker=raw_ticker,
-        resolved_ticker=f"{code}.{'SS' if code.startswith(('5','6','9')) else 'SZ'}",
+        resolved_ticker=f"{code}.BJ" if code.startswith(("4", "8", "92")) else f"{code}.{'SS' if code.startswith(('5','6','9')) else 'SZ'}",
         name=name,
         latest_price=latest_price,
         previous_close=previous_close,
@@ -77,7 +83,7 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
         pe_ttm=pe_ttm,
         pb=pb,
         roe=None,
-        data_points=len(history),
+        data_points=len(history), price_source=source, as_of=as_of, warning=warning,
     )
     return MarketData(snapshot=snapshot, history=history)
 

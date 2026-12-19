@@ -46,9 +46,9 @@ def _fetch(code: str) -> dict:
         "client": "WEB",
     })
 
-    rows = []
-    if resp and resp.get("success"):
-        rows = (resp.get("result") or {}).get("data") or []
+    if not resp or not resp.get("success"):
+        return {"_status": "failed"}
+    rows = (resp.get("result") or {}).get("data") or []
 
     if not rows:
         out["_status"] = "ok"

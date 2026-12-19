@@ -45,9 +45,9 @@ def _parse_sina_flow_rows(rows: list[dict]) -> list[dict]:
     Sina fields: opendate, r0_net(超大单) r1_net(大单) r2_net(中单) r3_net(小单),
     netamount. 主力净流入 = 超大单 + 大单 (same definition as eastmoney).
     """
-    def _wan(row: dict, key: str) -> float:
+    def _wan(row: dict, key: str) -> float | None:
         n = to_num(row.get(key))
-        return round(n / 1e4, 2) if n is not None else 0.0
+        return round(n / 1e4, 2) if n is not None else None
 
     records = []
     for row in rows:
@@ -55,7 +55,7 @@ def _parse_sina_flow_rows(rows: list[dict]) -> list[dict]:
         large_net = _wan(row, "r1_net")
         records.append({
             "日期": str(row.get("opendate", "")),
-            "主力净流入(万)": round(super_net + large_net, 2),
+            "主力净流入(万)": round(super_net + large_net, 2) if None not in (super_net, large_net) else None,
             "小单净流入(万)": _wan(row, "r3_net"),
             "中单净流入(万)": _wan(row, "r2_net"),
             "大单净流入(万)": large_net,
@@ -85,25 +85,22 @@ def _fill_daily_flow(out: dict, code: str) -> None:
             out["daily_flow"] = flow
             return
 
-        records = _parse_sina_flow_rows(data[-25:])
+        rows = sorted({r["opendate"]: r for r in data if r.get("opendate")}.values(),
+                      key=lambda r: r["opendate"])[-25:]
+        records = _parse_sina_flow_rows(rows)
 
         # 5-day and 20-day aggregates
-        main_5d = sum(r["主力净流入(万)"] for r in records[-5:])
-        main_20d = sum(r["主力净流入(万)"] for r in records[-20:])
-        super_5d = sum(r["超大单净流入(万)"] for r in records[-5:])
-        large_5d = sum(r["大单净流入(万)"] for r in records[-5:])
-        mid_5d = sum(r["中单净流入(万)"] for r in records[-5:])
-        small_5d = sum(r["小单净流入(万)"] for r in records[-5:])
+        def aggregate(label, days, keys):
+            if len(records) < days or any(to_num(r.get(k)) is None for r in rows[-days:] for k in keys):
+                return None
+            return round(sum(r[label + "(万)"] for r in records[-days:]), 2)
 
-        flow["主力净流入_5日(万)"] = round(main_5d, 2)
-        flow["主力净流入_20日(万)"] = round(main_20d, 2)
-        flow["超大单净流入_5日(万)"] = round(super_5d, 2)
-        flow["大单净流入_5日(万)"] = round(large_5d, 2)
-        flow["中单净流入_5日(万)"] = round(mid_5d, 2)
-        flow["小单净流入_5日(万)"] = round(small_5d, 2)
+        for days in (5, 20):
+            flow[f"主力净流入_{days}日(万)"] = aggregate("主力净流入", days, ("r0_net", "r1_net"))
+        for index, name in enumerate(("超大单", "大单", "中单", "小单")):
+            flow[name + "净流入_5日(万)"] = aggregate(name + "净流入", 5, [f"r{index}_net"])
 
-        # Trend assessment
-        if len(records) >= 5:
+        if flow["主力净流入_5日(万)"] is not None:
             recent_main = [r["主力净流入(万)"] for r in records[-5:]]
             if all(v > 0 for v in recent_main):
                 flow["近期趋势"] = "主力持续流入"
@@ -239,6 +236,7 @@ def compute_support_resistance(code: str) -> dict[str, Any]:
 
         latest = float(close.iloc[-1])
         out["最新价"] = latest
+        out["行情时间"] = str(close.index[-1])[:10]
 
         # ── Moving Averages ──────────────────────────────────────────────
         mas = {}

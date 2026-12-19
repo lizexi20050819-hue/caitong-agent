@@ -22,7 +22,7 @@ from backend.app.services.fetchers import (
     fetch_valuation,
 )
 from backend.app.services.fetchers.fetch_capital_flow import compute_support_resistance
-from backend.app.services.fetchers.utils import em_stock_name
+from backend.app.services.fetchers.utils import em_stock_name, to_num
 from backend.app.services.llm import complete_async, load_config
 from backend.app.services.market_data import fetch_market_data
 
@@ -210,7 +210,7 @@ def _lookup_by_code(code: str) -> dict[str, Any]:
 def get_etf_info(code: str) -> dict[str, Any]:
     """获取场内 ETF/LOF 实时行情和基本信息。
 
-    返回：最新价、净值(IOPV)、折溢价率、成交额、规模(AUM)、份额。
+    返回最新价、成交额、成交量及流通市值。无可信 IOPV 时不提供折溢价。
     用于：判断 ETF 的流动性、定价是否合理。
 
     Args:
@@ -218,11 +218,11 @@ def get_etf_info(code: str) -> dict[str, Any]:
     """
     try:
         from backend.app.services.fetchers.utils import (
-            _em_get, eastmoney_secid, EM_PUSH2, EM_UT, to_num,
+            _em_get, eastmoney_secid, EM_PUSH2, EM_UT, to_num, price_scale, quote_time,
         )
 
         secid = eastmoney_secid(code)
-        fields = "f43,f44,f45,f48,f57,f58,f60,f116,f117,f124"
+        fields = "f43,f47,f48,f57,f58,f59,f86,f117"
         resp = _em_get(f"{EM_PUSH2}/stock/get", params={
             "secid": secid, "fields": fields, "ut": EM_UT,
         })
@@ -230,24 +230,23 @@ def get_etf_info(code: str) -> dict[str, Any]:
         if not data:
             return {"error": f"未找到代码 {code} 的 ETF 实时数据"}
 
-        def _num(key, div=1.0):
-            return to_num(data.get(key, 0)) / div if to_num(data.get(key, 0)) else None
-
-        price = _num("f43", 100.0)     # 最新价 (scaled x100)
-        iopv = _num("f48", 1000.0)     # IOPV (scaled x1000)
-        premium = round((price / iopv - 1) * 100, 2) if iopv and price and iopv > 0 else None
-
+        if str(data.get("f57", code)) != code:
+            return {"error": "证券代码不匹配"}
+        amount = to_num(data.get("f48"))
+        price = to_num(data.get("f43"))
+        cap = to_num(data.get("f117"))
         return {
             "代码": code,
             "名称": str(data.get("f58", "")),
-            "最新价": price,
-            "净值(IOPV)": iopv,
-            "折溢价率(%)": premium,
-            "成交额(万元)": _num("f60"),
-            "成交量(手)": _num("f124"),
-            "流通市值(亿)": round(_num("f117") / 1e8, 2) if _num("f117") else None,
+            "最新价": price / price_scale(data, code) if price and price > 0 else None,
+            "净值(IOPV)": None,
+            "折溢价率(%)": None,
+            "成交额(万元)": round(amount / 10000, 2) if amount is not None else None,
+            "成交量(手)": to_num(data.get("f47")),
+            "流通市值(亿)": round(cap / 1e8, 2) if cap else None,
             "总份额(亿份)": None,
-            "日期": str(data.get("f124", "")),
+            "日期": quote_time(data.get("f86")),
+            "提示": "行情接口未提供可信 IOPV，无法计算折溢价",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -268,16 +267,21 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
 
         # 1. Top 10 holdings from eastmoney datacenter
         holdings = []
+        period = None
         resp = em_datacenter(
             "RPT_FUND_PORTFOLIO_HOLD",
             columns="ALL",
             filter_str=f'(FUND_CODE="{code.strip()}")',
             page_size=10,
-            sort_columns="HOLD_VAL",
-            sort_types="-1",
+            sort_columns="REPORT_DATE,HOLD_VAL",
+            sort_types="-1,-1",
         )
         if resp and resp.get("success"):
             for item in (resp.get("result") or {}).get("data") or []:
+                observed = str(item.get("REPORT_DATE") or "")[:10]
+                period = period or observed
+                if not observed or observed != period:
+                    continue
                 holdings.append({
                     "排名": len(holdings) + 1,
                     "股票代码": str(item.get("STOCK_CODE", "")),
@@ -294,11 +298,13 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
                 columns="ALL",
                 filter_str=f'(FUND_CODE="{code.strip()}")',
                 page_size=10,
-                sort_columns="HOLD_RATIO",
-                sort_types="-1",
+                sort_columns="REPORT_DATE,HOLD_RATIO",
+                sort_types="-1,-1",
             )
             if resp_s and resp_s.get("success"):
                 for item in (resp_s.get("result") or {}).get("data") or []:
+                    if not period or str(item.get("REPORT_DATE"))[:10] != period:
+                        continue
                     sectors.append({
                         "行业": str(item.get("INDUSTRY_NAME", "")),
                         "占净值比(%)": to_num(item.get("HOLD_RATIO")),
@@ -308,10 +314,10 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
 
         return {
             "代码": code,
-            "持仓截止期": "最新季报",
+            "持仓截止期": period,
             "前十大持仓": holdings,
             "行业分布": sectors,
-            "前十大集中度(%)": round(sum(h.get("占净值比(%)", 0) or 0 for h in holdings), 2) if holdings else None,
+            "前十大集中度(%)": round(sum(h.get("占净值比(%)", 0) or 0 for h in holdings), 2) if len(holdings) == 10 and all(h.get("占净值比(%)") is not None for h in holdings) else None,
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -321,7 +327,7 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
 def get_etf_performance(code: str) -> dict[str, Any]:
     """获取 ETF 近期收益和跟踪表现。
 
-    返回：近1月/3月/6月/1年净值涨跌幅、年化跟踪误差（如有）。
+    返回：近1月/3月/6月/1年复权价格涨跌幅、年化跟踪误差（如有）。
     用于：评估 ETF 的收益表现和跟踪效果。
 
     Args:
@@ -337,17 +343,17 @@ def get_etf_performance(code: str) -> dict[str, Any]:
         # ETF trades like a stock — use K-line Close as NAV proxy
         df = em_kline(code, days=400, freq="d", fqt=1)
         if df.empty:
-            return {"error": f"未获取到 {code} 的历史净值数据"}
+            return {"error": f"未获取到 {code} 的历史价格数据"}
 
         close = df["Close"].dropna()
         if len(close) < 2:
-            return {"error": "净值数据不足"}
+            return {"error": "价格数据不足"}
 
         def _period_return(days: int) -> float | None:
-            if len(close) < days:
+            if len(close) <= days:
                 return None
             recent = close.iloc[-1]
-            old = close.iloc[-min(days, len(close))]
+            old = close.iloc[-days - 1]
             if old and old > 0:
                 return round((recent / old - 1) * 100, 2)
             return None
@@ -358,14 +364,14 @@ def get_etf_performance(code: str) -> dict[str, Any]:
 
         return {
             "代码": code,
-            "最新净值": round(float(close.iloc[-1]), 4),
-            "净值日期": str(close.index[-1].date()) if hasattr(close.index[-1], 'date') else str(close.index[-1])[:10],
+            "复权收盘价": round(float(close.iloc[-1]), 4),
+            "行情时间": str(close.index[-1].date()) if hasattr(close.index[-1], 'date') else str(close.index[-1])[:10],
             "近1月涨跌幅(%)": _period_return(22),
             "近3月涨跌幅(%)": _period_return(66),
             "近6月涨跌幅(%)": _period_return(132),
             "近1年涨跌幅(%)": _period_return(252),
             "年化波动率(%)": volatility,
-            "数据说明": "基于场内交易价格计算，近似净值表现；跟踪误差需与基准指数对比",
+            "数据说明": "基于场内复权价格计算，不代表基金净值表现；跟踪误差需与基准指数对比",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -381,9 +387,13 @@ def get_market_data(ticker: str) -> dict[str, Any]:
     data = fetch_market_data(ticker)
     snap = data.snapshot
     return {
+        "报价来源": snap.price_source,
+        "行情时间": snap.as_of,
+        "提示": snap.warning,
         "名称": snap.name,
         "代码": snap.resolved_ticker,
         "最新价": snap.latest_price,
+        "昨收": snap.previous_close,
         "涨跌幅%": snap.daily_change_pct,
         "PE(TTM)": snap.pe_ttm,
         "PB": snap.pb,
@@ -393,12 +403,11 @@ def get_market_data(ticker: str) -> dict[str, Any]:
 
 @tool
 def get_financials(ticker: str) -> dict[str, Any]:
-    """获取 A 股财务数据。返回 ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、ROIC、6年营收/利润历史、股息率、分红记录。"""
-    data = fetch_market_data(ticker)
-    price = data.snapshot.latest_price
-    fin = fetch_financials(ticker, price)
+    """获取 A 股财务数据。返回 ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率、分红记录。"""
+    fin = fetch_financials(ticker)
     fh = fin.get("financial_health", {})
     return {
+        "报告期": fin.get("report_date"),
         "ROE(%)": fin.get("roe"),
         "ROE历史": fin.get("roe_history"),
         "净利率(%)": fin.get("net_margin"),
@@ -421,6 +430,7 @@ def get_valuation(ticker: str) -> dict[str, Any]:
     """获取估值分位。返回 PE/PB 当前值和 5 年历史分位（最低/最高/中位/当前处于多少%分位）。用于判断估值贵不贵。"""
     val = fetch_valuation(ticker)
     return {
+        "提示": val.get("warning"), "报价来源": val.get("source"), "行情时间": val.get("as_of"),
         "PE(TTM)": val.get("pe_ttm"),
         "PB": val.get("pb"),
         "PE_5年最低": val.get("pe_5y_min"),
@@ -484,6 +494,7 @@ def get_support_resistance(ticker: str) -> dict[str, Any]:
     sr = compute_support_resistance(ticker)
     return {
         "最新价": sr.get("最新价"),
+        "行情时间": sr.get("行情时间"),
         "支撑位": sr.get("支撑位"),
         "阻力位": sr.get("阻力位"),
         "均线": sr.get("均线"),
@@ -498,9 +509,9 @@ def get_research(ticker: str) -> dict[str, Any]:
     rs = res.get("rating_summary", {})
     ef = res.get("earnings_forecast", {})
     return {
-        "覆盖券商数": rs.get("total", 0),
-        "共识评级": rs.get("consensus", ""),
-        "买入/增持/中性/减持/卖出": f"{rs.get('buy',0)}/{rs.get('overweight',0)}/{rs.get('hold',0)}/{rs.get('underweight',0)}/{rs.get('sell',0)}",
+        "覆盖券商数": len({r["institution"] for r in res["reports"] if r["institution"]}) if res.get("reports_available") else None,
+        "共识评级": rs.get("consensus") if rs.get("total") else None,
+        "买入/增持/中性/减持/卖出": f"{rs.get('buy',0)}/{rs.get('overweight',0)}/{rs.get('hold',0)}/{rs.get('underweight',0)}/{rs.get('sell',0)}" if res.get("reports_available") else None,
         "盈利预测": {
             "年度": ef.get("预测年度"),
             "分析师数": ef.get("分析师数量"),
@@ -514,6 +525,8 @@ def get_research(ticker: str) -> dict[str, Any]:
 def get_lhb_data(ticker: str) -> dict[str, Any]:
     """获取龙虎榜数据。返回近30日上榜次数、机构vs游资买卖金额比例。"""
     lhb = fetch_lhb(ticker)
+    if not lhb or lhb.get("_status") == "failed":
+        return {"error": "龙虎榜数据不可用"}
     return {
         "近30日上榜次数": len(lhb.get("appearances", [])),
         "博弈格局": lhb.get("inst_vs_youzi", {}),
@@ -661,7 +674,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_etf_info",
-            "description": "获取场内 ETF/LOF 实时行情：最新价、净值(IOPV)、折溢价率、成交额、规模(AUM)。用于分析 ETF 流动性和定价。",
+            "description": "获取场内 ETF/LOF 最新价、成交额、成交量和流通市值。参考净值及折溢价不可用。",
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": "6位基金代码"}},
@@ -685,7 +698,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_etf_performance",
-            "description": "获取 ETF 近1月/3月/6月/1年净值涨跌幅和年化波动率。用于评估 ETF 收益表现。",
+            "description": "获取 ETF 近1月/3月/6月/1年复权价格涨跌幅和年化波动率。用于评估 ETF 收益表现。",
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": "6位基金代码"}},
@@ -709,7 +722,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_financials",
-            "description": "获取 A 股财务数据：ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、ROIC、6年营收/利润历史、股息率",
+            "description": "获取 A 股财务数据：ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},

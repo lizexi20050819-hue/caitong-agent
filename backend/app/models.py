@@ -19,6 +19,9 @@ class MarketSnapshot(BaseModel):
     pb: float | None = None
     roe: float | None = None
     data_points: int = 0
+    price_source: str | None = None
+    as_of: str | None = None
+    warning: str | None = None
 
 
 # ── Agent API ───────────────────────────────────────────────────────────────
@@ -28,6 +31,7 @@ class AgentRequest(BaseModel):
 
 
 class AgentResponse(BaseModel):
+    evidence: dict | None = None
     response: str
     tools_used: list[str] = Field(default_factory=list)
     thinking: list[str] = Field(default_factory=list)
@@ -39,6 +43,7 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
+    evidence: dict | None = None
     response: str
     conversation_id: str = ""
     tools_used: list[str] = Field(default_factory=list)
@@ -52,6 +57,7 @@ class BeginChatResponse(BaseModel):
 
 
 class ChatMessage(BaseModel):
+    evidence: dict | None = None
     role: str
     content: str
 
