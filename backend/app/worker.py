@@ -2,6 +2,9 @@
 import asyncio
 import json
 import logging
+import os
+import re
+from datetime import datetime
 import time
 from contextlib import suppress
 
@@ -9,8 +12,11 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from backend.app import config
-from backend.app.services import agent, job_store as store, observability
+from backend.app.services import agent, evidence, job_store as store, observability
 from backend.app.services.fetchers.cache import breaker_stats, cache_stats
+from backend.app.services.llm import BudgetExceeded
+from backend.app.services.feed_cache import CN
+from backend.app.services.fetchers.utils import em_realtime
 from backend.app.services.run_context import RunContext, current_run
 
 logger = logging.getLogger(__name__)
@@ -91,8 +97,11 @@ async def execute(rid):
                 return
             if data.get("error") or not data.get("response"):
                 raise ValueError("Missing agent response")
+            evidence.attach(ctx, data)
             await asyncio.to_thread(store.record, rid, status="succeeded", data=data,
                                     messages=ctx.messages)
+    except BudgetExceeded:
+        await asyncio.to_thread(store.record, rid, status="failed", data={"budget": True})
     except TimeoutError:
         await asyncio.to_thread(store.record, rid, status="timeout")
     except asyncio.CancelledError:
@@ -134,11 +143,30 @@ async def _reconcile(client):
         await asyncio.sleep(4)
 
 
+async def _warm(client, tickers):
+    """Opt in only. One replica refreshes configured public quotes on weekday sessions."""
+    while True:
+        now = datetime.now(CN)
+        minute = now.hour * 60 + now.minute
+        try:
+            if (now.weekday() < 5 and (570 <= minute <= 690 or 780 <= minute <= 900)
+                    and await client.set("caitong:warm", "1", nx=True, ex=30)):
+                for code in tickers:
+                    await asyncio.to_thread(em_realtime, code)
+        except Exception:
+            logger.exception("Quote refresh failed")
+        await asyncio.sleep(30)
+
+
 async def main():
     if not config.REDIS_URL:
         raise RuntimeError("REDIS_URL is required for the independent worker")
     async with broker() as client, asyncio.TaskGroup() as group:
         group.create_task(_reconcile(client))
+        tickers = [c.strip() for c in os.getenv("WARM_TICKERS", "").split(",")
+                   if re.fullmatch("[0-9]{6}", c.strip())]
+        if tickers:
+            group.create_task(_warm(client, tickers[:10]))
         for _ in range(config.WORKER_CONCURRENCY):
             group.create_task(_consume(client))
 

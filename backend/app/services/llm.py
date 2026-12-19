@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+from datetime import datetime
 import json
 import logging
 import os
 import time
 from backend.app.services import observability
+from backend.app.services.feed_cache import CN
 from backend.app.services.run_context import current_run
 from backend.app.db import ModelCall, session
 from typing import Any, AsyncGenerator
@@ -83,6 +85,14 @@ def _request(messages, tools, temperature=0.3, max_tokens=4096):
         raise RuntimeError("Missing LLM credentials")
     url = (config.get("base_url") or "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"}
+    ctx = current_run.get()
+    if ctx:
+        if (ctx.calls >= int(os.getenv("RUN_LLM_CALLS", "24"))
+                or ctx.tokens >= int(os.getenv("RUN_TOKEN_LIMIT", "200000"))
+                or ctx.cost >= float(os.getenv("RUN_COST_CNY", "2"))):
+            raise BudgetExceeded("本次分析已达到模型预算")
+        ctx.calls += 1
+    messages = [{k: v for k, v in m.items() if k != "_evidence"} for m in messages]
     body = {**model_options(config), "messages": messages, "temperature": temperature,
             "max_tokens": max_tokens}
     if tools:
@@ -90,21 +100,38 @@ def _request(messages, tools, temperature=0.3, max_tokens=4096):
     return url, headers, body
 
 
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+def estimate(model, tokens, usage, now):
+    """Use the published Flash schedule, or flat configured rates for other models."""
+    price = observability._price_per_million
+    flash = model == "deepseek-flash" and os.getenv("LLM_PROVIDER", "deepseek").lower() == "deepseek"
+    rate_in = Decimal(str(price("LLM_PRICE_INPUT_PER_M", 2)))
+    rate_out = Decimal(str(price("LLM_PRICE_OUTPUT_PER_M", 8)))
+    rate_hit = Decimal(str(price("LLM_PRICE_CACHED_PER_M", 0.04))) if flash else rate_in
+    hit = usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+    cached = min(tokens[0], max(0, hit)) if isinstance(hit, int) else 0
+    holiday = now.date().isoformat() in os.getenv("LLM_HOLIDAYS", "").split(",")
+    peak = not holiday and now.weekday() < 5 and (9 <= now.hour < 12 or 14 <= now.hour < 18)
+    total = (tokens[0] - cached) * rate_in + cached * rate_hit + tokens[1] * rate_out
+    return total / (2000000 if flash and not peak else 1000000), cached
+
+
 def _account(model, operation, started, payload, ok):
     duration = (time.perf_counter() - started) * 1000
     tokens = observability.usage_from_response(payload)
-    observability.METRICS.record_llm_call(duration, *tokens, ok=ok)
-    ctx = current_run.get()
-    if ctx is None:
-        return
     reported = payload.get("usage") or {}
     known = (any(k in reported for k in ("prompt_tokens", "input_tokens")) and
              any(k in reported for k in ("completion_tokens", "output_tokens")))
-    cost = None
-    if known:
-        rate_in = observability._price_per_million("LLM_PRICE_INPUT_PER_M", 2.0)
-        rate_out = observability._price_per_million("LLM_PRICE_OUTPUT_PER_M", 8.0)
-        cost = (tokens[0]*Decimal(str(rate_in)) + tokens[1]*Decimal(str(rate_out))) / 1000000
+    cost, hit = estimate(model, tokens, reported, datetime.now(CN)) if known else (None, 0)
+    observability.METRICS.record_llm_call(duration, *tokens, ok=ok, cost=float(cost or 0), cached=hit)
+    ctx = current_run.get()
+    if ctx is None:
+        return
+    ctx.tokens += sum(tokens)
+    ctx.cost += float(cost or 0)
     with session() as db, db.begin():
         db.add(ModelCall(run_id=ctx.id, model=model, operation=operation, created=time.time(),
                          duration_ms=round(duration), success=ok,

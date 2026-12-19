@@ -146,7 +146,10 @@ def _visible(raw):
         if role == "user" and content:
             ui.append({"role": "user", "content": content})
         elif role == "assistant" and content and not m.get("tool_calls"):
-            ui.append({"role": "assistant", "content": content})
+            entry = {"role": "assistant", "content": content}
+            if m.get("_evidence"):
+                entry["evidence"] = m["_evidence"]
+            ui.append(entry)
     return ui
 
 

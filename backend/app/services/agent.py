@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backend.app.services import observability
+from backend.app.services import observability, evidence, feed_cache
 from backend.app.services.llm import (
     async_stream_llm, complete as _call_llm, complete_async as _call_llm_async,
 )
@@ -655,24 +655,32 @@ async def _execute_tools_async(
     async def _invoke_one(tc: dict) -> tuple[dict, str, str]:
         """Run a single tool call → (tc, name, result_str)."""
         name = tc["function"]["name"]
-        args = json.loads(tc["function"]["arguments"])
         fn = TOOL_MAP.get(name)
-        ok = True
         started = time.perf_counter()
+        trace = []
+        token = feed_cache.sources.set(trace)
+        code = ""
         try:
-            if fn and hasattr(fn, 'ainvoke'):
+            args = json.loads(tc["function"]["arguments"])
+            if not fn:
+                raise ValueError("未知工具")
+            if name in evidence.LABELS:
+                code = evidence.security_code(name, args)
+                args = {"code" if name.startswith("get_etf") else "ticker": code}
+            if hasattr(fn, "ainvoke"):
                 result = await fn.ainvoke(args)
-            elif fn and hasattr(fn, 'invoke'):
+            elif hasattr(fn, "invoke"):
                 result = await asyncio.to_thread(fn.invoke, args)
-            elif fn:
-                result = await asyncio.to_thread(fn, **args)
             else:
-                ok = False
-                result = {"error": f"未知工具: {name}"}
-            result_str = _truncate_tool_result(result)
-        except Exception as exc:
-            ok = False
-            result_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                result = await asyncio.to_thread(fn, **args)
+        except Exception:
+            logger.warning("Tool failed: %s", name, exc_info=True)
+            result = {"error": "工具调用失败，请检查参数和证券代码" if fn else "未知工具"}
+        finally:
+            feed_cache.sources.reset(token)
+        result = evidence.capture(name, code, result, trace)
+        ok = not (isinstance(result, dict) and result.get("error"))
+        result_str = _truncate_tool_result(result)
         observability.METRICS.record_tool_call(
             name, (time.perf_counter() - started) * 1000, ok=ok
         )
@@ -767,7 +775,7 @@ async def analyze(user_message: str) -> dict[str, Any]:
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
@@ -823,7 +831,7 @@ async def _run_chat_loop(
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
@@ -1000,7 +1008,7 @@ async def _run_chat_loop_stream(
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。优先复用，只调确实缺失的数据。"
+                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
 
         response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)

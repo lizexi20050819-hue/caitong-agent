@@ -98,6 +98,8 @@ def _end(db, run, job, status, data=None, messages=None):
     else:
         error = {"timeout": "分析超时，请重试", "cancelled": "分析已取消",
                  "failed": "分析未完成，请重试"}[status]
+        if status == "failed" and data and data.get("budget"):
+            error = "本次分析已达到模型预算，请缩小问题范围"
         _add(db, job, "error", {"status": status, "message": error})
 
 

@@ -164,7 +164,7 @@ def test_stream_usage_and_missing_done(monkeypatch):
     recorded = []
     monkeypatch.setattr(llm, "load_config", lambda: {"model": "test", "api_key": "dummy"})
     monkeypatch.setattr(llm.observability.METRICS, "record_llm_call",
-                        lambda elapsed, p, c, ok: recorded.append((p, c, ok)))
+                        lambda elapsed, p, c, ok, cost, cached: recorded.append((p, c, ok, cached)))
 
     async def call(end):
         payload = 'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n' + end
@@ -176,4 +176,4 @@ def test_stream_usage_and_missing_done(monkeypatch):
     asyncio.run(call("data: [DONE]\n"))
     with pytest.raises(RuntimeError):
         asyncio.run(call(""))
-    assert recorded == [(5, 3, True), (5, 3, False)]
+    assert recorded == [(5, 3, True, 0), (5, 3, False, 0)]

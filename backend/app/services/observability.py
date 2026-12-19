@@ -28,7 +28,8 @@ def _price_per_million(env_name: str, default: float) -> float:
     """Token price in CNY per 1M tokens, overridable via env."""
     raw = os.getenv(env_name, "").strip()
     try:
-        return float(raw) if raw else default
+        value = float(raw) if raw else default
+        return value if 0 <= value < float("inf") else default
     except ValueError:
         return default
 
@@ -65,6 +66,8 @@ class Metrics:
         self._llm_errors = 0
         self._prompt_tokens = 0
         self._completion_tokens = 0
+        self._cost = 0.0
+        self._cached = 0
 
     # ── recording ────────────────────────────────────────────────────────────
 
@@ -96,8 +99,15 @@ class Metrics:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         ok: bool = True,
+        cost: float | None = None,
+        cached: int = 0,
     ) -> None:
         with self._lock:
+            self._cached += cached
+            if cost is None:
+                cost = (prompt_tokens * _price_per_million("LLM_PRICE_INPUT_PER_M", 2.0)
+                        + completion_tokens * _price_per_million("LLM_PRICE_OUTPUT_PER_M", 8.0)) / 1e6
+            self._cost += cost
             self._llm_calls += 1
             if not ok:
                 self._llm_errors += 1
@@ -127,11 +137,6 @@ class Metrics:
             llm_samples = list(self._llm_latency)
             price_in = _price_per_million("LLM_PRICE_INPUT_PER_M", 2.0)
             price_out = _price_per_million("LLM_PRICE_OUTPUT_PER_M", 8.0)
-            cost = (
-                self._prompt_tokens / 1_000_000 * price_in
-                + self._completion_tokens / 1_000_000 * price_out
-            )
-
             return {
                 "uptime_s": round(time.time() - self._started_at, 1),
                 "llm": {
@@ -146,7 +151,8 @@ class Metrics:
                     "p95_ms": _percentile(llm_samples, 0.95),
                     "prompt_tokens": self._prompt_tokens,
                     "completion_tokens": self._completion_tokens,
-                    "cost_cny": round(cost, 6),
+                    "cost_cny": round(self._cost, 9),
+                    "cached_input_tokens": self._cached,
                     "pricing_cny_per_m": {"input": price_in, "output": price_out},
                 },
                 "tools": dict(sorted(tools.items(), key=lambda kv: -kv[1]["p95_ms"])),
@@ -170,6 +176,8 @@ class Metrics:
             self._llm_errors = 0
             self._prompt_tokens = 0
             self._completion_tokens = 0
+            self._cost = 0.0
+            self._cached = 0
 
 
 METRICS = Metrics()
