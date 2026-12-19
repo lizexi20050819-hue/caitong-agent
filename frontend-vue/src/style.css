@@ -561,3 +561,14 @@ button:disabled {
     max-width: 100%;
   }
 }
+
+.chat-header { flex-wrap: wrap; }
+.run-actions { display: flex; gap: 8px; }
+.run-actions button {
+  background: white;
+  color: #194a84;
+  border: 1px solid #b4cde7;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+.run-actions button:last-child { color: #a52923; }
