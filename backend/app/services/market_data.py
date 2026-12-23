@@ -33,10 +33,8 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
     """Fetch A-share market data: eastmoney K-line + real-time snapshot."""
     code = normalize_code(raw_ticker)
 
-    # 1. eastmoney K-line (replaces baostock)
-    days = 430
-    history = em_kline(code, days=days, freq="d", fqt=1)
-
+    # Fetch hundreds of bars only when needed for a dated fallback.
+    history = pd.DataFrame()
     # 2. eastmoney real-time snapshot (best-effort)
     realtime = em_realtime(code)
 
@@ -45,7 +43,11 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
     source = realtime.get("source")
     as_of = realtime.get("as_of")
     warning = realtime.get("warning")
+    if realtime.get("static_source"):
+        warning = "同日同价静态市盈率来自" + realtime["static_source"]
     previous_close = realtime.get("previous_close")
+    if latest_price is None:
+        history = em_kline(code, days=430, freq="d", fqt=1)
     if latest_price is None and "Close" in history and not history.empty:
         latest_price = _last_float(history["Close"])
         previous_close = _second_last_float(history["Close"])
@@ -60,12 +62,7 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
         daily_change_pct = round((latest_price / previous_close - 1) * 100, 2)
 
     pe_ttm = realtime.get("pe_ttm")
-    if pe_ttm is None and "peTTM" in history and not history.empty:
-        pe_ttm = _last_float(history["peTTM"])
-
     pb = realtime.get("pb")
-    if pb is None and "pbMRQ" in history and not history.empty:
-        pb = _last_float(history["pbMRQ"])
 
     # name priority: realtime > K-line lookup > code
     name = realtime.get("name") or em_stock_name(code) or code
@@ -80,7 +77,7 @@ def fetch_market_data(raw_ticker: str, period: str = "1y") -> MarketData:
         previous_close=previous_close,
         daily_change_pct=daily_change_pct,
         market_cap=realtime.get("market_cap"),
-        pe_ttm=pe_ttm,
+        pe_ttm=pe_ttm, pe_dynamic=realtime.get("pe_dynamic"), pe_static=realtime.get("pe_static"),
         pb=pb,
         roe=None,
         data_points=len(history), price_source=source, as_of=as_of, warning=warning,

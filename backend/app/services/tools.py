@@ -57,40 +57,8 @@ def get_etf_info(code: str) -> dict[str, Any]:
     Args:
         code: 6位基金代码，如 510300
     """
-    try:
-        from backend.app.services.fetchers.utils import (
-            _em_get, eastmoney_secid, EM_PUSH2, EM_UT, to_num, price_scale, quote_time,
-        )
-
-        secid = eastmoney_secid(code)
-        fields = "f43,f47,f48,f57,f58,f59,f86,f117"
-        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
-            "secid": secid, "fields": fields, "ut": EM_UT,
-        })
-        data = (resp or {}).get("data") or {}
-        if not data:
-            return {"error": f"未找到代码 {code} 的 ETF 实时数据"}
-
-        if str(data.get("f57", code)) != code:
-            return {"error": "证券代码不匹配"}
-        amount = to_num(data.get("f48"))
-        price = to_num(data.get("f43"))
-        cap = to_num(data.get("f117"))
-        return {
-            "代码": code,
-            "名称": str(data.get("f58", "")),
-            "最新价": price / price_scale(data, code) if price and price > 0 else None,
-            "净值(IOPV)": None,
-            "折溢价率(%)": None,
-            "成交额(万元)": round(amount / 10000, 2) if amount is not None else None,
-            "成交量(手)": to_num(data.get("f47")),
-            "流通市值(亿)": round(cap / 1e8, 2) if cap else None,
-            "总份额(亿份)": None,
-            "日期": quote_time(data.get("f86")),
-            "提示": "行情接口未提供可信 IOPV，无法计算折溢价",
-        }
-    except Exception as exc:
-        return {"error": str(exc)}
+    from .fetchers.funds import quote
+    return quote(code)
 
 
 @tool
@@ -103,65 +71,8 @@ def get_etf_holdings(code: str) -> dict[str, Any]:
     Args:
         code: 6位基金代码，如 510300
     """
-    try:
-        from backend.app.services.fetchers.utils import em_datacenter
-
-        # 1. Top 10 holdings from eastmoney datacenter
-        holdings = []
-        period = None
-        resp = em_datacenter(
-            "RPT_FUND_PORTFOLIO_HOLD",
-            columns="ALL",
-            filter_str=f'(FUND_CODE="{code.strip()}")',
-            page_size=10,
-            sort_columns="REPORT_DATE,HOLD_VAL",
-            sort_types="-1,-1",
-        )
-        if resp and resp.get("success"):
-            for item in (resp.get("result") or {}).get("data") or []:
-                observed = str(item.get("REPORT_DATE") or "")[:10]
-                period = period or observed
-                if not observed or observed != period:
-                    continue
-                holdings.append({
-                    "排名": len(holdings) + 1,
-                    "股票代码": str(item.get("STOCK_CODE", "")),
-                    "股票名称": str(item.get("STOCK_NAME", "")),
-                    "占净值比(%)": to_num(item.get("HOLD_RATIO")),
-                    "持仓市值(万元)": to_num(item.get("HOLD_VAL")),
-                })
-
-        # 2. Sector allocation (best-effort from same source)
-        sectors = []
-        try:
-            resp_s = em_datacenter(
-                "RPT_FUND_INDUSTRY_ALLOC",
-                columns="ALL",
-                filter_str=f'(FUND_CODE="{code.strip()}")',
-                page_size=10,
-                sort_columns="REPORT_DATE,HOLD_RATIO",
-                sort_types="-1,-1",
-            )
-            if resp_s and resp_s.get("success"):
-                for item in (resp_s.get("result") or {}).get("data") or []:
-                    if not period or str(item.get("REPORT_DATE"))[:10] != period:
-                        continue
-                    sectors.append({
-                        "行业": str(item.get("INDUSTRY_NAME", "")),
-                        "占净值比(%)": to_num(item.get("HOLD_RATIO")),
-                    })
-        except Exception:
-            pass
-
-        return {
-            "代码": code,
-            "持仓截止期": period,
-            "前十大持仓": holdings,
-            "行业分布": sectors,
-            "前十大集中度(%)": round(sum(h.get("占净值比(%)", 0) or 0 for h in holdings), 2) if len(holdings) == 10 and all(h.get("占净值比(%)") is not None for h in holdings) else None,
-        }
-    except Exception as exc:
-        return {"error": str(exc)}
+    from .fetchers.funds import holdings
+    return holdings(code)
 
 
 @tool
@@ -175,13 +86,12 @@ def get_etf_performance(code: str) -> dict[str, Any]:
         code: 6位基金代码，如 510300
     """
     try:
-        from datetime import date, timedelta
         import math
         from backend.app.services.fetchers.utils import em_kline, to_num
 
-        today = date.today()
 
-        # ETF trades like a stock — use K-line Close as NAV proxy
+
+        # Use only explicitly adjusted price bars.
         df = em_kline(code, days=400, freq="d", fqt=1)
         if df.empty:
             return {"error": f"未获取到 {code} 的历史价格数据"}
@@ -196,12 +106,12 @@ def get_etf_performance(code: str) -> dict[str, Any]:
             recent = close.iloc[-1]
             old = close.iloc[-days - 1]
             if old and old > 0:
-                return round((recent / old - 1) * 100, 2)
+                return round(float(recent / old - 1) * 100, 2)
             return None
 
         # Daily returns for volatility
         rets = close.pct_change().dropna()
-        volatility = round(float(rets.std()) * math.sqrt(252) * 100, 2) if len(rets) > 0 else None
+        volatility = round(float(rets.std()) * math.sqrt(252) * 100, 2) if len(rets) > 1 else None
 
         return {
             "代码": code,
@@ -212,7 +122,7 @@ def get_etf_performance(code: str) -> dict[str, Any]:
             "近6月涨跌幅(%)": _period_return(132),
             "近1年涨跌幅(%)": _period_return(252),
             "年化波动率(%)": volatility,
-            "数据说明": "基于场内复权价格计算，不代表基金净值表现；跟踪误差需与基准指数对比",
+            "数据说明": "前复权场内价，按22/66/132/252个交易日近似，波动率按全样本日收益标准差×√252。仅用已收盘日线，不代表净值",
         }
     except Exception as exc:
         return {"error": str(exc)}
@@ -224,7 +134,15 @@ def get_etf_performance(code: str) -> dict[str, Any]:
 
 @tool
 def get_market_data(ticker: str) -> dict[str, Any]:
-    """获取 A 股实时行情。返回价格、涨跌幅、PE(TTM)、PB、K线数据点数。"""
+    """获取 A 股实时行情。返回价格、涨跌幅、PE(TTM)、动态市盈率、静态市盈率、PB、K线数据点数。"""
+    from datetime import datetime
+    from .feed_cache import CN
+    from .trading import day_type, suspension
+    now = datetime.now(CN)
+    status = suspension(ticker, now) if day_type(now.date()) == "交易日" else day_type(now.date())
+    if status.startswith("停牌（"):
+        return {"代码": ticker, "交易状态": status, "最新价": None, "涨跌幅%": None,
+                "日期": now.date().isoformat(), "提示": "停牌期间无实时成交价"}
     data = fetch_market_data(ticker)
     snap = data.snapshot
     return {
@@ -239,15 +157,30 @@ def get_market_data(ticker: str) -> dict[str, Any]:
         "PE(TTM)": snap.pe_ttm,
         "PB": snap.pb,
         "PB口径": "行情源市净率，不参与 PB(MRQ) 历史分位计算",
-        "数据点数": snap.data_points,
+        "交易状态": status, "动态市盈率": snap.pe_dynamic, "静态市盈率": snap.pe_static,
+        "市盈率口径": "滚动、动态年化、上年度静态分别列示，行情源原值",
+        "数据点数": snap.data_points or None,
     }
 
 
 @tool
 def get_financials(ticker: str) -> dict[str, Any]:
-    """获取 A 股财务数据。返回 ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率、分红记录。"""
+    """获取 A 股财务数据。返回 加权ROE、ROIC、归母净利润增速、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率、分红记录。"""
+    from .fetchers.fetch_financials import annual_indicators
+    from .fetchers.utils import background
+    indicators = background(annual_indicators, ticker)
     fin = fetch_financials(ticker)
+    annual = indicators.result()
+    period = fin.get("report_date") or max(annual, default=None)
+    row = annual.get(period, {})
+    years = fin.get("financial_years") or sorted(d[:4] for d in annual)[-6:]
+    weighted = [to_num(annual.get(year + "-12-31", {}).get("ROEJQ")) for year in years]
     fh = fin.get("financial_health", {})
+
+    def ratio(key, field):
+        value = fh.get(key)
+        return value if value is not None else to_num(row.get(field))
+
     annual_yield = None
     quote_date = None
     if fin.get("cash_total") is not None:
@@ -258,23 +191,25 @@ def get_financials(ticker: str) -> dict[str, Any]:
         if cap and cap > 0 and quote_date:
             annual_yield = round(fin["cash_total"] / cap * 100, 2)
     return {
-        "报告期": fin.get("report_date"),
-        "ROE(%)": fin.get("roe"),
-        "ROE历史": fin.get("roe_history"),
-        "净利率(%)": fin.get("net_margin"),
-        "毛利率(%)": fin.get("gross_margin"),
+        "报告期": period, "年报公告日": str(row.get("NOTICE_DATE") or "")[:10] or None,
+        "ROE(%)": to_num(row.get("ROEJQ")), "ROE历史": weighted,
+        "ROE口径": "东方财富年报加权净资产收益率 ROEJQ",
+        "净利率(%)": to_num(row.get("XSJLL")), "毛利率(%)": to_num(row.get("XSMLL")),
+        "利润率口径": "东方财富销售净利率 XSJLL、销售毛利率 XSMLL，银行未披露项留空",
+        "归母净利润增速(%)": fin.get("net_profit_growth"),
+        "增速口径": "相邻年报营业总收入、归母净利润同比，基期非正留空",
         "营收增速(%)": fin.get("revenue_growth"),
         "营收历史(亿)": fin.get("revenue_history"),
         "净利润历史(亿)": fin.get("net_profit_history"),
-        "年份": fin.get("financial_years"),
-        "资产负债率(%)": fh.get("debt_ratio"),
-        "流动比率": fh.get("current_ratio"),
-        "速动比率": fh.get("quick_ratio"),
-        "ROIC(%)": fh.get("roic"),
+        "年份": years, "分红年份": fin.get("dividend_years"),
+        "资产负债率(%)": ratio("debt_ratio", "ZCFZL"),
+        "流动比率": ratio("current_ratio", "LD"),
+        "速动比率": ratio("quick_ratio", "SD"),
+        "ROIC(%)": to_num(row.get("ROIC")), "ROIC口径": "东方财富年度投入资本回报率 ROIC",
         "股息率(%)": annual_yield,
         "股息率口径": f"{fin['cash_year']}自然年现金分红总额 / {quote_date}总市值" if annual_yield is not None else None,
-        "速动比率口径": "（流动资产－存货）/ 流动负债",
-        "提示": "缺少统一口径的投入资本，ROIC 未计算" if fh.get("roic") is None else None,
+        "速动比率口径": "（流动资产－存货）/ 流动负债" if fh.get("quick_ratio") is not None else "同报告期 F10 速动比率 SD（如有）",
+        "提示": "同年报主要指标缺失，未作推算" if not row else ("银行财报不适用一般工商企业的部分比率" if row.get("ORG_TYPE") == "银行" else None),
         "年度分红(亿元)": fin.get("dividend_amounts"),
     }
 
@@ -287,6 +222,7 @@ def get_valuation(ticker: str) -> dict[str, Any]:
         "提示": val.get("warning"), "报价来源": val.get("source"), "行情时间": val.get("as_of"),
         "PE(TTM)": round(val["pe_ttm"], 2) if val.get("pe_ttm") is not None else None,
         ("PB(MRQ)" if val.get("pb_basis") else "PB"): round(val["pb"], 2) if val.get("pb") is not None else None,
+        "静态市盈率": val.get("pe_static"),
         "样本起日": val.get("period_start"), "样本交易日": val.get("sample_count"),
         "PE有效数": val.get("pe_count"), "PB有效数": val.get("pb_count"),
         "分位口径": "近五年正值样本中低于当日值的比例，市净率按 MRQ 计算" if val.get("pb_basis") else None,
@@ -320,10 +256,10 @@ def get_industry(ticker: str) -> dict[str, Any]:
 
 @tool
 def get_capital_flow(ticker: str) -> dict[str, Any]:
-    """获取资金面数据。返回每日资金流向（主力/超大单/大单/中单/小单）、北向资金、大宗交易、限售解禁。"""
+    """获取资金面数据。返回每日资金流向（主力/超大单/大单/中单/小单）、定期披露股东数据。"""
     cf = fetch_capital_flow(ticker)
     nb = cf.get("northbound", {})
-    bt = cf.get("block_trades", {})
+
     rs = cf.get("restricted_shares", {})
     df = cf.get("daily_flow", {})
     return {
@@ -335,8 +271,11 @@ def get_capital_flow(ticker: str) -> dict[str, Any]:
         "小单净流入_5日(万)": df.get("小单净流入_5日(万)"),
         "资金趋势": df.get("近期趋势"),
         "近5日明细": df.get("每日明细"),
-        "北向持股比例(%)": nb.get("hold_pct"),
-        "北向持股数": nb.get("hold_num"),
+        "资金口径": "新浪最近有效交易记录，超大单与大单净额之和，元汇总后转万元",
+        "香港中央结算持流通股比例(%)": nb.get("hold_pct"),
+        "香港中央结算持股数(股)": nb.get("hold_num"), "持股截止日": nb.get("date"),
+        "股东人数截止日": nb.get("count_date"), "限售截止日": rs.get("date"),
+        "提示": cf.get("warning") or "香港中央结算持股为定期披露，不能代替北向实时资金流或持仓",
         "股东人数": nb.get("shareholder_count"),
         "限售股占比(%)": rs.get("limited_shares_pct"),
     }
@@ -353,7 +292,8 @@ def get_support_resistance(ticker: str) -> dict[str, Any]:
     """
     sr = compute_support_resistance(ticker)
     return {
-        "最新价": sr.get("最新价"),
+        "复权收盘价": sr.get("最新价"), "报价来源": sr.get("source"),
+        "技术口径": "前复权日线，仅用已收盘日线，布林带20日样本标准差×2，枢轴用前20日",
         "行情时间": sr.get("行情时间"),
         "支撑位": sr.get("支撑位"),
         "阻力位": sr.get("阻力位"),
@@ -486,10 +426,13 @@ async def role_play_investor(investor_name: str, stock_data: str) -> dict[str, A
         json_match = _re.search(r'\{[^{}]*"score"[^{}]*\}', content, _re.DOTALL)
         if json_match:
             parsed = json.loads(json_match.group(0))
+            if (type(parsed.get("score")) is not int or not 0 <= parsed["score"] <= 100
+                    or parsed.get("verdict") not in ("看多", "中性", "看空")):
+                return {"error": "投资人评分或方向格式无效"}
             return {
                 "investor": investor_name,
-                "score": int(parsed.get("score", 0)),
-                "verdict": str(parsed.get("verdict", "中性")),
+                "score": parsed["score"],
+                "verdict": parsed["verdict"],
                 "comment": str(parsed.get("comment", "")),
             }
         # Fallback: return raw content
@@ -500,8 +443,8 @@ async def role_play_investor(investor_name: str, stock_data: str) -> dict[str, A
             "comment": content[:100],
             "note": "LLM 未返回标准 JSON，以上为原始输出",
         }
-    except Exception as exc:
-        return {"error": f"投资人 {investor_name} 评审失败: {str(exc)}"}
+    except Exception:
+        return {"error": "投资人评审请求或格式校验失败"}
 
 
 ALL_TOOLS = [
@@ -538,7 +481,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_etf_info",
-            "description": "获取场内 ETF/LOF 最新价、成交额、成交量和流通市值。参考净值及折溢价不可用。",
+            "description": "获取场内 ETF/LOF 最新价、成交额、成交量和流通市值。同快照可校验时返回参考净值和折溢价，单位净值分开列示。",
             "parameters": {
                 "type": "object",
                 "properties": {"code": {"type": "string", "description": "6位基金代码"}},
@@ -574,7 +517,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_market_data",
-            "description": "获取 A 股实时行情：最新价、涨跌幅、PE(TTM)、PB",
+            "description": "获取 A 股实时行情：最新价、涨跌幅、PE(TTM)、动态市盈率、静态市盈率、PB",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
@@ -586,7 +529,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_financials",
-            "description": "获取 A 股财务数据：ROE、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率",
+            "description": "获取 A 股财务数据：加权ROE、ROIC、归母净利润增速、净利率、毛利率、营收增速、负债率、流动比、速动比、6年营收/利润历史、股息率",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
@@ -622,7 +565,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_capital_flow",
-            "description": "获取每日资金流向（主力/超大单/大单/中单/小单净流入）、北向资金持股、限售解禁。用于判断资金面和主力动向。",
+            "description": "获取每日资金流向（主力/超大单/大单/中单/小单净流入）、香港中央结算定期持股、限售占比，不代表北向实时持仓。用于判断资金面和主力动向。",
             "parameters": {
                 "type": "object",
                 "properties": {"ticker": {"type": "string", "description": "6位A股代码"}},
@@ -670,7 +613,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "role_play_investor",
-            "description": "让一位知名投资人基于真实数据独立做出评分和评价。每次调用会发起独立的 LLM 请求，以该投资人的专属视角评估，不受主 Agent 观点影响。可用：巴菲特、格雷厄姆、段永平、彼得林奇、张坤、赵老哥、利弗莫尔、达里奥。完整分析时建议调用 2-3 位风格差异最大的投资人以获得多方独立观点。",
+            "description": "让一位知名投资人基于真实数据独立做出评分和评价。每次调用会发起独立的 LLM 请求，以该投资人的专属视角评估，不受主 Agent 观点影响。可用：巴菲特、格雷厄姆、段永平、彼得林奇、张坤、赵老哥、利弗莫尔、达里奥。仅用户明确要求时使用。",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -13,7 +13,7 @@ from datetime import date
 from typing import Any
 
 from backend.app.services.fetchers.utils import (
-    _em_get, EM_DATACENTER, normalize_code, safe_fetch, today, to_num, to_yi,
+    background, _em_get, EM_DATACENTER, normalize_code, safe_fetch, today, to_num, to_yi,
 )
 
 logger = logging.getLogger(__name__)
@@ -28,11 +28,14 @@ def _fetch(code: str, current_price: float | None) -> dict:
     out: dict[str, Any] = {}
 
     # ── 1. Annual income statements (last 6 years) ─────────────────────────
-    income_rows = _fetch_annual_report("RPT_DMSK_FN_INCOME", code, count=6)
+    income = background(_fetch_annual_report, "RPT_DMSK_FN_INCOME", code, count=6)
+    bonus = background(_em_get, "https://emweb.securities.eastmoney.com/PC_HSF10/BonusFinancing/PageAjax",
+                       params={"code": f"{'SH' if code.startswith(('5','6','9')) else 'SZ'}{code}"})
 
     # ── 2. Annual balance sheets (last 6 years) ────────────────────────────
     balance_rows = _fetch_annual_report("RPT_DMSK_FN_BALANCE", code, count=6)
 
+    income_rows = income.result()
     # Build balance sheet index by REPORT_DATE
     balance_by_date: dict[str, dict] = {}
     for r in balance_rows:
@@ -53,10 +56,13 @@ def _fetch(code: str, current_price: float | None) -> dict:
             str(r.get("REPORT_DATE", ""))[:4] for r in income_rows[-6:]
         ]
 
-        # Revenue growth (latest year vs prior)
-        if (len(rev_history) >= 2 and rev_history[-1] is not None and rev_history[-2]
-                and rev_history[-2] > 0 and int(out["financial_years"][-1]) - int(out["financial_years"][-2]) == 1):
-            out["revenue_growth"] = round((rev_history[-1] / rev_history[-2] - 1) * 100, 2)
+        # Compare consecutive reports in yuan, before rounding to display units.
+        if len(income_rows) >= 2 and int(out["financial_years"][-1]) - int(out["financial_years"][-2]) == 1:
+            for field, key in (("TOTAL_OPERATE_INCOME", "revenue_growth"),
+                               ("PARENT_NETPROFIT", "net_profit_growth")):
+                old, new = [to_num(r.get(field)) for r in income_rows[-2:]]
+                if old and old > 0 and new is not None:
+                    out[key] = round((new / old - 1) * 100, 2)
 
         # Latest income row for margins
         latest_inc = income_rows[-1]
@@ -72,8 +78,9 @@ def _fetch(code: str, current_price: float | None) -> dict:
 
         # Gross margin = (revenue - COGS) / revenue * 100
         operate_cost = to_num(latest_inc.get("OPERATE_COST"))
-        if operate_cost is not None and revenue and revenue > 0:
-            out["gross_margin"] = round((revenue - operate_cost) / revenue * 100, 2)
+        operating = to_num(latest_inc.get("OPERATE_INCOME"))
+        if operate_cost is not None and operating and operating > 0:
+            out["gross_margin"] = round((operating - operate_cost) / operating * 100, 2)
 
         # ROE = net profit / shareholders' equity * 100
         equity = to_num(latest_bal.get("TOTAL_EQUITY"))
@@ -117,14 +124,12 @@ def _fetch(code: str, current_price: float | None) -> dict:
 
     # ── 3. Dividend history from F10 BonusFinancing API ───────────────────
     try:
-        resp_div = _em_get(
-            "https://emweb.securities.eastmoney.com/PC_HSF10/BonusFinancing/PageAjax",
-            params={"code": f"{'SH' if code.startswith(('5','6','9')) else 'SZ'}{code}"},
-            timeout=15,
-        )
+        resp_div = bonus.result()
         if resp_div:
             # lnfhrz = annual dividend summary, fhyx = dividend intention details
-            lnfhrz = resp_div.get("lnfhrz") or []
+            lnfhrz = [r for r in resp_div.get("lnfhrz") or [] if r.get("SECURITY_CODE") == code
+                      and str(r.get("STATISTICS_YEAR", "")).isdigit()
+                      and int(r["STATISTICS_YEAR"]) < today().year]
 
             # Annual dividend totals (亿元)
             div_yearly = sorted(lnfhrz, key=lambda r: str(r.get("STATISTICS_YEAR", "")))
@@ -184,7 +189,36 @@ def _fetch_annual_report(report_name: str, code: str, count: int = 6) -> list[di
                 period = date.fromisoformat(str(row.get("REPORT_DATE"))[:10])
             except ValueError:
                 continue
-            if (period.month, period.day) == (12, 31) and period < today() and str(row.get("SECURITY_CODE", code)) == code:
+            if (period.month, period.day) == (12, 31) and period < today() and _matches(row, code):
                 annual.setdefault(period, row)
         return [annual[p] for p in sorted(annual)[-count:]]
     return []
+
+def _matches(row, code):
+    if row.get("SECURITY_CODE") != code or row.get("DATE_TYPE_CODE", "001") != "001":
+        return False
+    try:
+        return not row.get("NOTICE_DATE") or date.fromisoformat(str(row["NOTICE_DATE"])[:10]) <= today()
+    except ValueError:
+        return False
+
+
+def annual_indicators(code):
+    market = "BJ" if code.startswith(("4", "8", "92")) else "SH" if code.startswith("6") else "SZ"
+    params = {"reportName": "RPT_F10_FINANCE_MAINFINADATA", "columns": "ALL",
+              "filter": f'(SECUCODE="{code}.{market}")(REPORT_TYPE="年报")',
+              "sortColumns": "REPORT_DATE", "sortTypes": "-1", "pageSize": 8,
+              "source": "HSF10", "client": "PC"}
+    response = _em_get("https://datacenter.eastmoney.com/securities/api/data/v1/get", params=params)
+    rows = ((response or {}).get("result") or {}).get("data") or []
+    result = {}
+    for row in rows:
+        if not _matches(row, code) or row.get("REPORT_TYPE") != "年报" or row.get("CURRENCY") != "CNY":
+            continue
+        try:
+            day = date.fromisoformat(row["REPORT_DATE"][:10])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if day < today() and day.strftime("%m%d") == "1231":
+            result.setdefault(str(day), row)
+    return result

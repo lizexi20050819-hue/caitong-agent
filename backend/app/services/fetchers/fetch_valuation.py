@@ -47,13 +47,13 @@ def _compute(
     # ── 1. PE / PB + 5-year percentile from daily snapshots ─────────
     _fill_em_pe_pb(out, code)
 
-    # ── 2. PS(TTM) = market_cap / revenue ────────────────────────────────
+    # ── 2. Annual PS uses last full-year revenue ────────────────────────────────
     pe_ttm = out.get("pe_ttm")
     if market_cap and latest_revenue and latest_revenue > 0:
-        out["ps_ttm"] = round(market_cap / latest_revenue, 2)
+        out["ps_annual"] = round(market_cap / latest_revenue, 2)
 
     # ── 3. PEG = PE / growth_rate ────────────────────────────────────────
-    growth = revenue_growth or net_profit_growth
+    growth = net_profit_growth
     if pe_ttm and growth and growth > 0:
         out["peg"] = round(pe_ttm / growth, 2)
     elif pe_ttm and growth and growth <= 0:
@@ -100,11 +100,17 @@ def _fill_em_pe_pb(out, code):
     days = sorted(day for day in data if day > start)
     out.update(source="东方财富估值分析", as_of=end.isoformat(), period_start=days[0].isoformat(),
                sample_count=len(days), pb_basis="MRQ")
+    out["ps_ttm"] = to_num(data[end].get("PS_TTM"))
+    out["pe_static"] = to_num(data[end].get("PE_LAR"))
     warnings = []
     for metric, col in (("pe", "PE_TTM"), ("pb", "PB_MRQ")):
-        current = to_num(data[end].get(col))
+        def precise(row):
+            raw = row.get(col)
+            return float(str(raw).replace(",", "")) if to_num(raw) is not None and "%" not in str(raw) else None
+
+        current = precise(data[end])
         out["pe_ttm" if metric == "pe" else "pb"] = current
-        values = [(day, to_num(data[day].get(col))) for day in days]
+        values = [(day, precise(data[day])) for day in days]
         valid = [(day, x) for day, x in values if x is not None and x > 0]
         out[metric + "_count"] = len(valid)
         if len(valid) < 1000 or valid[0][0] > start + timedelta(days=31):

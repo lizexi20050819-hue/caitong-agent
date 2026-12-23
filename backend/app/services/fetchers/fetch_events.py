@@ -1,110 +1,56 @@
-"""Dimension 15 · A-share 事件催化剂 — 分红 / 限售解禁 / 公告."""
+"""Dated corporate disclosures. Missing interfaces never imply no events."""
+from datetime import date
 
-from __future__ import annotations
-
-import logging
-from datetime import date, timedelta
-from typing import Any
-
-from backend.app.services.fetchers.utils import (
-    _em_get, EM_DATACENTER, normalize_code, safe_fetch,
-)
-
-logger = logging.getLogger(__name__)
+from .utils import _em_get, em_datacenter, normalize_code, safe_fetch, today
 
 
-def fetch_events(ticker: str) -> dict[str, Any]:
-    code = normalize_code(ticker)
-    return safe_fetch(lambda: _fetch(code), default={})
+def notices(code):
+    data = _em_get("https://np-anotice-stock.eastmoney.com/api/security/ann",
+                   params=dict(stock_list=code, page_size=10, page_index=1, ann_type="A", sr=-1))
+    if not data or data.get("success") != 1:
+        return []
+    return [{"title": r["title"], "date": r["notice_date"][:10], "id": r.get("art_code")}
+            for r in (data.get("data") or {}).get("list") or []
+            if r.get("title") and r.get("notice_date") and
+            any(c.get("stock_code") == code for c in r.get("codes") or [])]
 
 
-def _fetch(code: str) -> dict:
-    out: dict[str, Any] = {"upcoming": [], "past_recent": []}
+def fetch_events(ticker):
+    return safe_fetch(lambda: _fetch(normalize_code(ticker)))
 
-    today = date.today()
 
-    # 1. Dividend history from eastmoney datacenter
-    resp_div = _em_get(EM_DATACENTER, params={
-        "reportName": "RPT_DIVIDEND_HISTORY",
-        "columns": "ALL",
-        "filter": f'(SECURITY_CODE="{code}")',
-        "pageNumber": "1",
-        "pageSize": "5",
-        "sortTypes": "-1",
-        "sortColumns": "DIVIDEND_YEAR",
-        "source": "WEB",
-        "client": "WEB",
-    })
-    if resp_div and resp_div.get("success"):
-        for item in (resp_div.get("result") or {}).get("data") or []:
-            plan_date = str(item.get("PLAN_DATE", item.get("EX_DIVIDEND_DATE", "")))
-            if plan_date and plan_date >= today.strftime("%Y%m%d"):
-                out["upcoming"].append({
-                    "date": plan_date,
-                    "event": f"分红: {item.get('DIVIDEND_PLAN', '—')}",
-                    "impact": "medium",
-                    "days_away": None,
-                })
+def _fetch(code):
+    out = {"upcoming": [], "past_recent": [], "missing": []}
+    current = today()
 
-    # 2. Notices from eastmoney datacenter
-    resp_notice = _em_get(EM_DATACENTER, params={
-        "reportName": "RPT_NOTICE_INFO",
-        "columns": "ALL",
-        "filter": f'(SECURITY_CODE="{code}")',
-        "pageNumber": "1",
-        "pageSize": "10",
-        "sortTypes": "-1",
-        "sortColumns": "NOTICE_DATE",
-        "source": "WEB",
-        "client": "WEB",
-    })
-    if resp_notice and resp_notice.get("success"):
-        for item in (resp_notice.get("result") or {}).get("data") or []:
-            title = str(item.get("NOTICE_TITLE", ""))
-            notice_date = str(item.get("NOTICE_DATE", ""))
-            impact = "low"
-            if any(kw in title for kw in ["年报", "中报", "季报", "解禁", "增发", "重组", "并购"]):
-                impact = "high"
-            elif any(kw in title for kw in ["股东大会", "分红", "除权", "业绩预告", "回购"]):
-                impact = "medium"
-            out["upcoming"].append({
-                "date": notice_date,
-                "event": title[:100],
-                "impact": impact,
-                "days_away": None,
-            })
+    def add(stamp, title):
+        try:
+            day = date.fromisoformat(str(stamp)[:10])
+        except ValueError:
+            return
+        days = (day - current).days
+        if days >= -90 and title:
+            out["upcoming" if days >= 0 else "past_recent"].append(
+                {"date": str(day), "event": title, "days_away": days})
 
-    # 3. Restricted shares release from eastmoney datacenter
-    resp_rs = _em_get(EM_DATACENTER, params={
-        "reportName": "RPT_RESTRICTED_SHARES",
-        "columns": "ALL",
-        "filter": f'(SECURITY_CODE="{code}")',
-        "pageNumber": "1",
-        "pageSize": "20",
-        "sortTypes": "1",
-        "sortColumns": "RELEASE_DATE",
-        "source": "WEB",
-        "client": "WEB",
-    })
-    if resp_rs and resp_rs.get("success"):
-        for item in (resp_rs.get("result") or {}).get("data") or []:
-            rel_date = str(item.get("RELEASE_DATE", ""))
-            try:
-                rd = date.fromisoformat(rel_date[:10])
-                days = (rd - today).days
-            except (ValueError, TypeError):
-                days = None
-            if days is not None and days >= 0:
-                out["upcoming"].append({
-                    "date": rel_date,
-                    "event": f"限售解禁: {item.get('RELEASE_SHARES', '—')} 股",
-                    "impact": "high",
-                    "days_away": days,
-                })
-
-    # Sort by days_away
-    out["upcoming"].sort(
-        key=lambda e: e.get("days_away") if e.get("days_away") is not None else 999
-    )
-    out["_status"] = "ok"
+    alerts = notices(code)
+    if not alerts:
+        out["missing"].append("公告")
+    for row in alerts:
+        add(row["date"], row["title"])
+    for report, field in (("RPT_SHAREBONUS_DET", "EX_DIVIDEND_DATE"), ("RPT_LIFT_STAGE", "FREE_DATE")):
+        response = em_datacenter(report, filter_str=f'(SECURITY_CODE="{code}")', sort_columns=field)
+        rows = ((response or {}).get("result") or {}).get("data") or []
+        if not rows:
+            out["missing"].append(report)
+        for row in rows:
+            if row.get("SECURITY_CODE") != code:
+                continue
+            if field == "FREE_DATE":
+                add(row.get(field), "限售解禁 " + (row.get("FREE_SHARES_TYPE") or ""))
+            elif row.get("ASSIGN_PROGRESS") == "实施分配":
+                add(row.get(field), "除权除息 " + (row.get("IMPL_PLAN_PROFILE") or ""))
+    out["upcoming"].sort(key=lambda r: r["date"])
+    out["past_recent"].sort(key=lambda r: r["date"], reverse=True)
+    out["_status"] = "failed" if len(out["missing"]) == 3 else "partial" if out["missing"] else "ok"
     return out

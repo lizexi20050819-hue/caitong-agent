@@ -7,6 +7,8 @@ no akshare / baostock dependency.
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import math
 import re
 import os
@@ -23,12 +25,19 @@ from backend.app.services import feed_cache
 from backend.app.services.feed_cache import CN
 
 logger = logging.getLogger(__name__)
+_io = ThreadPoolExecutor(12, thread_name_prefix="feeds")
+
+
+def background(fn, *args, **kwargs):
+    """Only schedule leaf reads here. Preserve the caller's per-tool trace."""
+    return _io.submit(copy_context().run, fn, *args, **kwargs)
+
 
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://quote.eastmoney.com/",
 }
-_TIMEOUT = 15
+_TIMEOUT = 6
 
 # ── Proxy bypass for Chinese financial data sources ─────────────────────────
 
@@ -56,11 +65,6 @@ def _patch_proxy_for_finance() -> None:
         new_no_proxy = f"{existing},{_FINANCIAL_DOMAINS}" if existing else _FINANCIAL_DOMAINS
         os.environ["NO_PROXY"] = new_no_proxy
         os.environ["no_proxy"] = new_no_proxy
-        for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            val = os.environ.get(var, "")
-            if "socks" in val.lower():
-                os.environ.pop(var, None)
-                logger.info("Removed SOCKS proxy env var: %s=%s", var, val)
 
 
 _patch_proxy_for_finance()
@@ -234,6 +238,7 @@ def _request_json(
     timeout: int = _TIMEOUT,
     ttl: float | None = None,
     require_status_200: bool = False,
+    parser=None,
 ) -> Any:
     """Cached + retried + breaker-guarded request. Returns parsed JSON or None.
 
@@ -244,15 +249,20 @@ def _request_json(
     ttl = ttl_for_url(url) if ttl is None else ttl
     key = ("http", source, method, url, make_key(params or {}, json_body or {}))
 
+    endpoint = (params or {}).get("reportName") or urlparse(url).path
+    if endpoint in ("RPT_CUSTOM_SUSPEND_DATA_INTERFACE", "RPT_VALUEANALYSIS_DET", "RPT_DAILYBILLBOARD_DETAILSNEW"):
+        ttl = min(ttl, 60 if "SUSPEND" in endpoint else 300)
+    details = {"endpoint": endpoint}
     return feed_cache.fetch((key, ttl, require_status_200, make_key(headers or {})), source, ttl,
                             lambda: _network(method, url, params, json_body, headers,
-                                             timeout, require_status_200, source))
+                                             min(timeout, 6), require_status_200, source, details, parser),
+                            details)
 
 
-def _network(method, url, params, json_body, headers, timeout, require_status_200, source):
-
+def _network(method, url, params, json_body, headers, timeout, require_status_200, source, details, parser):
     breaker = breaker_for(source)
     if not breaker.allow():
+        details["reason"] = "接口熔断中"
         logger.debug("circuit open for %s — skipped %s", source, url[:100])
         return None
 
@@ -273,17 +283,63 @@ def _network(method, url, params, json_body, headers, timeout, require_status_20
                 timeout=timeout,
                 proxies={"http": None, "https": None},
             )
-        if require_status_200:
-            if resp.status_code != 200:
-                raise requests.HTTPError(f"HTTP {resp.status_code}")
-        else:
-            resp.raise_for_status()
-        return resp.json()
+        details["http"] = resp.status_code
+        if resp.status_code != 200:
+            raise requests.HTTPError(f"HTTP {resp.status_code}")
+        payload = parser(resp) if parser else resp.json()
+        if isinstance(payload, dict):
+            status = payload.get("rc", payload.get("ErrCode", payload.get("code")))
+            if isinstance(status, (int, str)):
+                details["business"] = str(status)[:16]
+            if (payload.get("success") in (False, "false", "0") or payload.get("rc", 0) not in (0, "0")
+                    or payload.get("ErrCode", 0) not in (0, "0")
+                    or source.endswith("gtimg.cn") and status not in (0, "0", None)):
+                details["reason"] = "业务状态异常 " + str(status)[:16]
+                return None
+            data = payload.get("data")
+            args = params or {}
+            if "/stock/get" in url and "fields" in args:
+                code = args["secid"].split(".")[-1]
+                if (not isinstance(data, dict) or ("f57" in args["fields"] and data.get("f57") != code)
+                        or "f43" in args["fields"] and (not to_num(data.get("f43"))
+                            or not quote_time(data.get("f86")) or data.get("f59") not in (2, 3, 4))):
+                    details["reason"] = "行情为空或代码不匹配"
+                    return None
+            if "/kline/get" in url and (not isinstance(data, dict) or not data.get("klines")
+                    or data.get("code") != args["secid"].split(".")[-1]
+                    or any(len(str(line).split(",")) != 11 for line in data["klines"])):
+                details["reason"] = "K线缺失或格式异常"
+                return None
+            if "reportName" in args:
+                rows = (payload.get("result") or {}).get("data") or []
+                match = re.search(r'\(SECURITY_CODE="([0-9]{6})"\)', args.get("filter", ""))
+                if match and (not rows or not all(row.get("SECURITY_CODE") == match[1] for row in rows)):
+                    details["reason"] = "报表无匹配证券数据"
+                    return None
+            if source.endswith("gtimg.cn") and isinstance(data, dict):
+                symbol = args.get("code") or args.get("param", "").split(",")[0]
+                target = data.get(symbol) or {}
+                if "minute/query" in url:
+                    fields = (target.get("qt") or {}).get(symbol) or []
+                    if len(fields) < 40 or fields[2] != symbol[2:] or not quote_time(fields[30]) or not to_num(fields[3]):
+                        details["reason"] = "腾讯快照代码、时间或价格缺失"
+                        return None
+                if "fqkline/get" in url:
+                    parts = args["param"].split(",")
+                    if not target.get(parts[-1] + parts[1]):
+                        details["reason"] = "腾讯缺少指定复权序列"
+                        return None
+            if source.endswith("gtimg.cn") and not isinstance(data, dict):
+                details["reason"] = "腾讯数据格式异常"
+                return None
+        return payload
 
     data: Any = None
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
+            details["attempts"] = attempt + 1
+            details.pop("http", None)
             data = _once()
             last_exc = None
             break
@@ -296,6 +352,9 @@ def _network(method, url, params, json_body, headers, timeout, require_status_20
             time.sleep(0.3)
 
     if last_exc is not None:
+        details["reason"] = ("请求超时" if isinstance(last_exc, requests.Timeout) else
+                             "HTTP " + str(details["http"]) if isinstance(last_exc, requests.HTTPError)
+                             else type(last_exc).__name__)
         breaker.record_failure()
         logger.debug("%s failed (%s): %s", source, type(last_exc).__name__, url[:100])
         return None
@@ -306,7 +365,11 @@ def _network(method, url, params, json_body, headers, timeout, require_status_20
 
 def _em_get(url: str, params: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
     """GET an eastmoney API → parsed JSON, or None when the source is down."""
-    return _request_json("GET", url, params=params, timeout=timeout)
+    result = _request_json("GET", url, params=params, timeout=timeout)
+    if url == EM_DATACENTER and params and "filter" in params and not (result or {}).get("success"):
+        return _request_json("GET", url.replace("datacenter.", "datacenter-web."),
+                             params=params, timeout=timeout)
+    return result
 
 
 def _em_post(url: str, json_data: dict | None = None, timeout: int = _TIMEOUT) -> dict | None:
@@ -384,6 +447,12 @@ def em_kline(
         df.attrs["source"] = "腾讯财经"
     else:
         df.attrs["source"] = "东方财富"
+    if not df.empty:
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        now = datetime.now(CN)
+        # Today's partial bar may use lower precision than the quote.
+        end = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
+        df = df[(df.index.date <= end) & (df["Close"] > 0) & (df["Close"] < 1e6)]
     return df
 
 
@@ -393,10 +462,10 @@ def em_realtime(code: str) -> dict:
     Returns dict with keys: name, price, previous_close, market_cap, pe_ttm, pb.
     """
     result = {}
-    # Try eastmoney first
+    tx_request = background(tx_realtime, code)
     try:
         secid = eastmoney_secid(code)
-        fields = "f57,f58,f43,f59,f60,f86,f116,f164,f167"
+        fields = "f57,f58,f43,f59,f60,f86,f116,f162,f163,f164,f167"
         params = {"secid": secid, "fields": fields, "ut": EM_UT}
         resp = _em_get(f"{EM_PUSH2}/stock/get", params=params)
         data = (resp or {}).get("data") or {}
@@ -409,13 +478,15 @@ def em_realtime(code: str) -> dict:
             "price": _em_parse_num(data.get("f43"), divisor=scale),
             "previous_close": _em_parse_num(data.get("f60"), divisor=scale),
             "market_cap": to_num(data.get("f116")),
+            "pe_dynamic": _em_parse_num(data.get("f162"), 100),
+            "pe_static": _em_parse_num(data.get("f163"), 100),
             "pe_ttm": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f164"))),
             "pb": (lambda v: round(v / 100, 2) if v else None)(to_num(data.get("f167"))),
         }
     except (ValueError, TypeError, AttributeError, OverflowError):
         result = {}
 
-    tx = tx_realtime(code)
+    tx = tx_request.result()
     quotes = [q for q in (result, tx) if q and 0 < (q.get("price") or 0) < 1e6
               and (not q.get("as_of") or q["as_of"] <= datetime.now(CN).isoformat())]
     if not quotes:
@@ -424,6 +495,10 @@ def em_realtime(code: str) -> dict:
     best = quotes[0]
     if len(quotes) == 2:
         other = quotes[1]
+        if (best.get("as_of") and other.get("as_of") and best["as_of"][:10] == other["as_of"][:10]
+                and best["price"] == other["price"] and not best.get("pe_static") and other.get("pe_static")):
+            best["pe_static"] = other["pe_static"]
+            best["static_source"] = other["source"]
         if abs(other["price"] / best["price"] - 1) > .01:
             best["warning"] = f'两源价格差异超过 1%，{other["source"]}报价 {other["price"]} 元，需复核'
             if not best.get("as_of") or best.get("as_of") == other.get("as_of"):
@@ -779,8 +854,8 @@ def tx_kline(code: str, days: int = 400, freq: str = "d", fqt: int = 1) -> pd.Da
     freq_map = {"d": "day", "w": "week", "m": "month"}
     freq_str = freq_map.get(freq, "day")
     # Use qfq (前复权) by default, equivalent to eastmoney fqt=1
-    fq_map = {0: freq_str, 1: f"qfq{freq_str}", 2: f"hfq{freq_str}"}
-    fq_str = fq_map.get(fqt, f"qfq{freq_str}")
+    fq_map = {0: "", 1: "qfq", 2: "hfq"}
+    fq_str = fq_map[fqt]
 
     try:
         data = _request_json(
@@ -793,9 +868,7 @@ def tx_kline(code: str, days: int = 400, freq: str = "d", fqt: int = 1) -> pd.Da
         if data is None:
             return _empty_history()
         stock_key = f"{prefix}{code}"
-        # Tencent always returns bars under freq_str key (day/week/month),
-        # regardless of the fq_type param used in the request
-        bars = (data.get("data", {}).get(stock_key, {}) or {}).get(freq_str, []) or []
+        bars = (data.get("data", {}).get(stock_key, {}) or {}).get(fq_str + freq_str, [])
         if not bars:
             return _empty_history()
 
@@ -836,7 +909,7 @@ def tx_realtime(code: str) -> dict:
     Tencent quote fields for A-shares (approximate mapping):
       [0]=market, [1]=name, [2]=code, [3]=price, [4]=prev_close,
       [5]=open, [6]=volume, [31]=change%, [33]=high, [34]=low,
-      [39]=PE(TTM), [44]=market_cap(亿), [46]=PB, [52]=PE(dynamic)
+      [39]=PE(TTM), [45]=market_cap(亿), [46]=PB, [52]=PE(dynamic)
     """
     prefix = _tx_market_prefix(code)
     try:
@@ -859,6 +932,8 @@ def tx_realtime(code: str) -> dict:
         def _f(i, div=1.0):
             try:
                 v = float(fields[i])
+                if not math.isfinite(v):
+                    return None
                 return round(v / div, 4) if div != 1.0 else v
             except (IndexError, ValueError, TypeError):
                 return None
@@ -868,9 +943,12 @@ def tx_realtime(code: str) -> dict:
             "name": str(fields[1]) if len(fields) > 1 else code,
             "price": _f(3),
             "previous_close": _f(4),
-            # field[44] = 总市值(亿), field[46] = PB, field[39] = PE(TTM)
-            "market_cap": _f(44) * 1e8 if _f(44) else None,
-            "pe_ttm": _f(39),
+            # field[45] = 总市值(亿), field[46] = PB, field[39] = PE(TTM)
+            "market_cap": _f(45) * 1e8 if _f(45) else None,
+            "pe_ttm": _f(39), "pe_dynamic": _f(52), "pe_static": _f(53),
+            "volume": _f(36), "amount_wan": _f(57), "float_cap_yi": _f(44),
+            "category": fields[61] if len(fields) > 61 else None,
+            "iopv_candidate": _f(78), "premium_candidate": _f(77),
             "pb": _f(46),
         }
     except Exception:

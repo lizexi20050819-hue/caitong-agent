@@ -54,6 +54,10 @@ async def _generate(ctx, job):
     if job.kind == "chat_followup":
         return await agent.continue_chat(cid, job.question, owner, saved=True)
 
+    async def notify(payload):
+        return await asyncio.to_thread(store.record, ctx.id, {"event": "tool_state", "data": payload})
+
+    ctx.notify = notify
     events = (agent.continue_chat_stream(cid, job.question, owner, saved=True)
               if job.kind == "stream_followup" else agent.run_chat_stream(cid, owner))
     pending, last = [], 0
@@ -97,6 +101,10 @@ async def execute(rid):
                 return
             if data.get("error") or not data.get("response"):
                 raise ValueError("Missing agent response")
+            if ctx.cost_warning:
+                data["response"] += "\n\n> 费用提醒：本次估算已达费用预算的 80% 或以上。"
+                if ctx.messages:
+                    ctx.messages[-1]["content"] = data["response"]
             evidence.attach(ctx, data)
             await asyncio.to_thread(store.record, rid, status="succeeded", data=data,
                                     messages=ctx.messages)
@@ -121,7 +129,15 @@ async def execute(rid):
 async def _consume(client):
     while True:
         try:
-            item = await client.bzpopmin(QUEUE, timeout=2)
+            try:
+                item = await client.bzpopmin(QUEUE, timeout=2)
+            except RedisError:
+                # PostgreSQL claims are fenced even when multiple workers poll.
+                queued = await asyncio.to_thread(store.sweep)
+                if queued:
+                    await execute(next(iter(queued)))
+                await asyncio.sleep(2)
+                continue
             if item:
                 await execute(item[1])
         except Exception:
@@ -147,9 +163,9 @@ async def _warm(client, tickers):
     """Opt in only. One replica refreshes configured public quotes on weekday sessions."""
     while True:
         now = datetime.now(CN)
-        minute = now.hour * 60 + now.minute
+        from backend.app.services.trading import session_state
         try:
-            if (now.weekday() < 5 and (570 <= minute <= 690 or 780 <= minute <= 900)
+            if (session_state(now) == "交易中"
                     and await client.set("caitong:warm", "1", nx=True, ex=30)):
                 for code in tickers:
                     await asyncio.to_thread(em_realtime, code)

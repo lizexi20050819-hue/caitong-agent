@@ -95,6 +95,14 @@ class ModelCall(Base):
     estimated_cny = sa.Column(sa.Numeric(18, 9))
 
 
+class CallBilling(Base):
+    __tablename__ = "llm_billing"
+    call_id = sa.Column(sa.ForeignKey("llm_calls.id", ondelete="CASCADE"), primary_key=True)
+    cache_hit = sa.Column(sa.Integer)
+    cache_miss = sa.Column(sa.Integer)
+    period = sa.Column(sa.String(16), nullable=False)
+
+
 class Bucket(Base):
     __tablename__ = "usage_buckets"
     key = sa.Column(sa.String(160), primary_key=True)

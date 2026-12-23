@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from datetime import date, datetime
+from .utils import today, background, CN
+from ..trading import day_type, previous_session, suspension
 
 from backend.app.services.fetchers.utils import (
     _em_get, _sina_get_json, sina_market_prefix,
@@ -25,9 +28,13 @@ def fetch_capital_flow(ticker: str) -> dict[str, Any]:
 def _fetch(code: str) -> dict:
     out: dict[str, Any] = {}
 
+    now = datetime.now(CN)
+    status = background(suspension, code, now) if day_type(now.date()) == "交易日" else None
     _fill_daily_flow(out, code)
+    if status and (state := status.result()).startswith("停牌（"):
+        out["daily_flow"] = {}
+        out["warning"] = state + "，不将无交易占位记录计作资金流"
     _fill_northbound(out, code)
-    _fill_block_trades(out, code)
     _fill_restricted_shares(out, code)
 
     out["_status"] = "ok"
@@ -85,7 +92,15 @@ def _fill_daily_flow(out: dict, code: str) -> None:
             out["daily_flow"] = flow
             return
 
-        rows = sorted({r["opendate"]: r for r in data if r.get("opendate")}.values(),
+        dated = {}
+        for r in data:
+            try:
+                day = date.fromisoformat(r["opendate"])
+            except (ValueError, TypeError, KeyError):
+                continue
+            if day <= today() and day_type(day) in ("交易日", "日历未知"):
+                dated[day] = r
+        rows = sorted(dated.values(),
                       key=lambda r: r["opendate"])[-25:]
         records = _parse_sina_flow_rows(rows)
 
@@ -93,7 +108,11 @@ def _fill_daily_flow(out: dict, code: str) -> None:
         def aggregate(label, days, keys):
             if len(records) < days or any(to_num(r.get(k)) is None for r in rows[-days:] for k in keys):
                 return None
-            return round(sum(r[label + "(万)"] for r in records[-days:]), 2)
+            dates = sorted(dated)[-days:]
+            if any(day_type(d) == "交易日" and previous_session(d) not in (None, prev)
+                   for prev, d in zip(dates, dates[1:])):
+                return None
+            return round(sum(to_num(r[k]) for r in rows[-days:] for k in keys) / 10000, 2)
 
         for days in (5, 20):
             flow[f"主力净流入_{days}日(万)"] = aggregate("主力净流入", days, ("r0_net", "r1_net"))
@@ -109,7 +128,7 @@ def _fill_daily_flow(out: dict, code: str) -> None:
             elif sum(recent_main) > 0:
                 flow["近期趋势"] = "主力偏多"
             else:
-                flow["近期趋势"] = "主力偏空"
+                flow["近期趋势"] = "主力偏空" if sum(recent_main) < 0 else "净额持平"
 
         # Keep last 5 days detail
         flow["每日明细"] = records[-5:]
@@ -121,6 +140,12 @@ def _fill_daily_flow(out: dict, code: str) -> None:
 
 
 # ── 北向资金 ─────────────────────────────────────────────────────────────────
+
+def _dated(rows, code):
+    valid = [r for r in rows if r.get("SECURITY_CODE") == code
+             and "1900-01-01" < str(r.get("END_DATE") or "")[:10] <= today().isoformat()]
+    return sorted(valid, key=lambda r: r["END_DATE"], reverse=True)
+
 
 def _fill_northbound(out: dict, code: str) -> None:
     """Northbound holdings from F10 shareholder research API."""
@@ -134,45 +159,26 @@ def _fill_northbound(out: dict, code: str) -> None:
         )
         if resp:
             # sdltgd = Top 10 circulating shareholders
-            sdltgd = resp.get("sdltgd") or []
+            sdltgd = _dated(resp.get("sdltgd") or [], code)
             # Look for HK / 香港 in holder names
             for holder in sdltgd[:10]:
                 name = str(holder.get("HOLDER_NAME", ""))
-                if any(kw in name for kw in ["香港", "HK", "香港中央结算", "沪股通", "深股通"]):
+                if name == "香港中央结算有限公司" and holder["END_DATE"] == sdltgd[0]["END_DATE"]:
+                    nb["date"] = holder["END_DATE"][:10]
                     nb["hold_pct"] = to_num(holder.get("FREE_HOLDNUM_RATIO"))
                     nb["hold_num"] = to_num(holder.get("HOLD_NUM"))
                     break
 
             # gdrs = shareholder count trend
-            gdrs = resp.get("gdrs") or []
+            gdrs = _dated(resp.get("gdrs") or [], code)
             if gdrs:
                 latest_gdrs = gdrs[0]
+                nb["count_date"] = latest_gdrs["END_DATE"][:10]
                 nb["shareholder_count"] = to_num(latest_gdrs.get("HOLDER_TOTAL_NUM"))
     except Exception as exc:
         logger.debug("Northbound fetch failed for %s: %s", code, exc)
 
     out["northbound"] = nb
-
-
-# ── 大宗交易 ─────────────────────────────────────────────────────────────────
-
-def _fill_block_trades(out: dict, code: str) -> None:
-    """Block trades — attempted via F10 API, fallback to empty."""
-    bt: dict[str, Any] = {"count_60d": None, "recent_trades": [], "avg_premium_pct": None}
-    try:
-        prefix = "SH" if code.startswith(("5", "6", "9")) else "SZ"
-        resp = _em_get(
-            "https://emweb.securities.eastmoney.com/PC_HSF10/BonusFinancing/PageAjax",
-            params={"code": f"{prefix}{code}"},
-            timeout=15,
-        )
-        if resp:
-            # zfmx has rights issue details; block trades may be in another section
-            pass
-    except Exception as exc:
-        logger.debug("Block trades fetch failed for %s: %s", code, exc)
-
-    out["block_trades"] = bt
 
 
 # ── 限售解禁 ─────────────────────────────────────────────────────────────────
@@ -189,9 +195,10 @@ def _fill_restricted_shares(out: dict, code: str) -> None:
         )
         if resp:
             # ltgf has restricted shares info
-            ltgf = resp.get("ltgf") or []
+            ltgf = _dated(resp.get("ltgf") or [], code)
             if ltgf:
                 latest = ltgf[0]
+                rs["date"] = latest["END_DATE"][:10]
                 rs["unlimited_shares"] = to_num(latest.get("UNLIMITED_SHARES_RATIO"))
                 rs["limited_shares_pct"] = to_num(latest.get("LIMITED_SHARES_RATIO"))
     except Exception as exc:
@@ -223,7 +230,7 @@ def compute_support_resistance(code: str) -> dict[str, Any]:
     try:
         from backend.app.services.fetchers.utils import em_kline
 
-        df = em_kline(code, days=300, freq="d", fqt=1)
+        df = em_kline(code, days=430, freq="d", fqt=1)
         if df.empty or "Close" not in df.columns:
             return out
 
@@ -235,6 +242,7 @@ def compute_support_resistance(code: str) -> dict[str, Any]:
             return out
 
         latest = float(close.iloc[-1])
+        out["source"] = df.attrs.get("source")
         out["最新价"] = latest
         out["行情时间"] = str(close.index[-1])[:10]
 
@@ -270,10 +278,10 @@ def compute_support_resistance(code: str) -> dict[str, Any]:
                     supports.append({"类型": f"{label}低点", "价格": l})
 
         # ── Pivot Point ──────────────────────────────────────────────────
-        if len(high) >= 20 and len(low) >= 20 and len(close) >= 20:
+        if min(len(high), len(low), len(close)) >= 21:
             # Use last 20 bars for pivot calculation
-            ph = float(high.iloc[-20:-1].max())   # period high
-            pl = float(low.iloc[-20:-1].min())     # period low
+            ph = float(high.iloc[-21:-1].max())   # period high
+            pl = float(low.iloc[-21:-1].min())     # period low
             pc = float(close.iloc[-2])              # previous close
             pivot = round((ph + pl + pc) / 3, 2)
             r1 = round(2 * pivot - pl, 2)

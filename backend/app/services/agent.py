@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from .run_context import current_run
 import re
 import time
 import uuid
@@ -46,82 +48,8 @@ SUMMARY_MAX_CHARS = 600
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PROMPTS_DIR = _PROJECT_ROOT / "data" / "prompts"
 
-_SYSTEM_DEFAULT = """你是 A 股投研 Agent。目标：理解用户意图，用**最少必要**的工具获取数据，给出有观点的结论。
-
-## 工作方式（Agent 思维）
-
-每轮回答前先在心里明确：
-1. **用户真正要什么**（完整分析 / 单点追问 / 对比 / 是否值得买）
-2. **最少需要哪些数据**——只调与问题直接相关的工具，禁止无脑全量拉取
-3. **是否需要投资人视角**——仅当用户要完整首诊、或明确问「投资人怎么看/多方观点」时，才调用 `role_play_investor`（1-3 位即可，按问题选维度）
-4. **何时可以不调工具**——追问且上下文已有数据时，直接基于历史 tool 结果回答
-
-## 确定标的
-
-用户可能说名称（如「茅台」「沪深300ETF」）或代码。你必须按场景处理：
-
-- **首次分析新标的**：先调用 `resolve_stock_code` 查找代码
-- **追问同一标的**（上下文已有的 tool 结果对该标的已有代码和数据）：**禁止重复调用 resolve_stock_code**，直接复用已有代码和数据
-- **切换新标的**（用户提到新的股票名称或代码）：重新调用 `resolve_stock_code`
-- 无论如何，禁止自己凭空编造代码
-
-判断标准：翻看历史 tool 结果，如果已有该标的的 resolve 结果和数据，就是「追问同一标的」；如果用户提到的名称/代码与历史不同，才是「切换标的」。
-
-## 工具选用原则（示例，非固定流程）
-
-| 用户意图 | 优先工具（按需，不必全调） |
-|---------|---------------------------|
-| 估值贵不贵 | resolve → 估值/行情相关（追问时跳过 resolve） |
-| 北向/资金 | resolve → 资金类（追问时跳过 resolve） |
-| 财务质量 | resolve → 财务相关（追问时跳过 resolve） |
-| 完整分析某股 | resolve → 2-4 个关键维度 + 可选投资人 |
-| ETF 值得买吗 | resolve → etf_info/holdings/performance + 按需穿透 |
-| 追问同一标的 | **禁止调用工具**，直接用历史 tool 结果回答；除非用户明确要之前没拉过的数据 |
-
-调工具前用一两句话说明**为什么调这个工具**（会展示在用户界面的推理步骤中）。
-
-## 对话模式
-
-- **首轮完整分析**：给出综合评分 + 分章节结论；章节随问题展开，不必套固定模板
-- **追问**：只答所问，不重复整份报告；无新评分时可省略综合评分段
-- **换标的或缺数据**：重新 resolve，再按需调工具
-
-## 输出格式（完整分析时遵守）
-
-- 第一块先写综合评分：`### 综合评分\n**XX/100** — 看多/中性/看空（一句话理由）`
-- 然后 `---` 和正文（核心数据、估值、资金、投资人观点等——**有什么写什么**）
-- 追问轮若无新评分，可省略综合评分段
-
-## 无关问题（必须遵守）
-
-- 仅回答 **A 股个股、场内 ETF/基金** 投研问题
-- 天气、编程、闲聊、写诗等：**礼貌拒答**，说明职责边界
-- 无关问题 **禁止调用任何工具**，禁止编造数据
-
-## 关键规则
-
-- 数字必须来自工具结果，没有就说「暂无该数据」
-- 投资人评审必须基于真实数据
-- 敢于表态，综合评分 0-100
-
-> 不构成投资建议
-"""
-
-_PLAN_DEFAULT = """请仅针对用户最新问题，输出简洁分析计划（3-5 条，每条一行）：
-
-**第一步：检查上下文已有数据**。翻看历史 tool 结果，列出已有该标的的哪些数据（如 PE/PB/ROE/北向/财务等）。如果该标的的数据已经齐全，直接写「数据已充足，无需新工具调用」。
-
-然后：
-1. 用户意图是什么
-2. 已有数据 vs 缺失数据（如已有则标注"复用"）
-3. 最小必要工具（仅列出确实缺少、必须新调的工具；已有数据的维度写"无需"）
-4. 是否需要 role_play_investor（仅完整首诊或用户明确问投资人/多方观点时）
-5. 预期输出要点
-
-重要：追问同一标的时，如果历史 tool 结果已覆盖用户问题的数据维度，必须标注"数据已充足"并跳过所有工具。
-
-不要调用工具，不要写最终结论。"""
-
+_SYSTEM_DEFAULT = '仅回答A股和场内基金问题。历史仅用于识别证券。按问题选择最少工具，数字只能引用本轮工具结果，注明口径和日期，缺失项不得推算。'
+_PLAN_DEFAULT = '仅针对最新问题列出最少必要查询，最多三行。历史仅用于识别标的，按需重新取数。明确可并行的工具，除非用户明确要求否则不调用投资人评审。不要调用工具或输出结论。'
 _VERIFY_DEFAULT = """你是审查员。请审视上面的分析草稿，逐项检查后输出修正版最终结论：
 
 1. **数据支撑**：每个关键数字是否有工具返回的原始数据作为依据？无依据的数字要删除或标注"暂无数据"
@@ -207,6 +135,37 @@ def _latest_user_message(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def schemas_for(messages):
+    """Limit clear single-purpose queries. Keep the full choice for open questions."""
+    query = _latest_user_message(messages)
+    available = {row["function"]["name"] for row in TOOL_SCHEMAS}
+    if not re.search("投资人|巴菲特|段永平|格雷厄姆|彼得林奇|张坤|赵老哥|利弗莫尔|达里奥|多方观点", query):
+        available.discard("role_play_investor")
+    if len(query) <= 40 and not re.search("分析|风险|值得|评估|对比|比较|走势|怎么看|表现|投资|买|卖|综合", query):
+        rules = {
+            "get_market_data": r"最新价|现价|股价|行情|涨跌幅|动态市盈率|静态市盈率",
+            "get_financials": r"ROE|ROIC|营收|净利润|毛利率|净利率|股息率|负债率|速动比|流动比",
+            "get_valuation": r"分位|估值|五年|历史PE|历史PB|贵不贵|MRQ",
+            "get_capital_flow": r"资金流|主力|北向|大单|股东人数",
+            "get_industry": r"行业|同业",
+            "get_research": r"研报|券商|评级|EPS",
+            "get_lhb_data": r"龙虎榜",
+            "get_support_resistance": r"支撑位|阻力位|布林带|均线",
+            "get_etf_info": r"溢价|折价|净值|IOPV",
+            "get_etf_holdings": r"持仓|集中度",
+        }
+        selected = {key for key, regex in rules.items() if re.search(regex, query, re.I)}
+        if re.search("PE|PB|市盈率|市净率", query, re.I) and not selected.intersection({"get_industry", "get_valuation"}):
+            selected.add("get_market_data")
+        if selected and "role_play_investor" not in available:
+            if "get_market_data" in selected:
+                selected.add("get_etf_info")  # type can be unknown until resolution
+            if re.search("ETF|基金", query, re.I):
+                selected.update({"get_etf_info", "get_etf_performance", "get_etf_holdings"})
+            available = selected | {"resolve_stock_code"}
+    return [row for row in TOOL_SCHEMAS if row["function"]["name"] in available]
+
+
 def _needs_plan(messages: list[dict[str, Any]]) -> bool:
     """Short follow-ups with prior tool context skip the extra planning LLM call.
 
@@ -219,7 +178,10 @@ def _needs_plan(messages: list[dict[str, Any]]) -> bool:
         return False
     # Session has tool data → likely a follow-up; skip plan unless it's a
     # long / complex request that genuinely benefits from planning.
-    if _session_has_stock_context(messages) and len(user_msg) <= 80:
+    if len(user_msg) <= 80 and (any("【历史话题" in m.get("content", "") for m in messages if m.get("content"))
+                               or _session_has_stock_context(messages)):
+        return False
+    if len(schemas_for(messages)) <= 4 and len(user_msg) <= 32:
         return False
     return True
 
@@ -456,7 +418,7 @@ async def _enforce_output_format(
 ) -> str:
     """If the verified output looks like a full analysis but lacks a scoring
     block, issue a one-shot correction.  Skips for short / follow-up replies."""
-    if not _needs_scoring_block(verified):
+    if not _needs_scoring_block(verified) or not re.search("完整|综合|全面|评分", _latest_user_message(messages)):
         return verified
 
     correction_messages = list(messages) + [
@@ -522,18 +484,40 @@ def _truncate_tool_result(result: Any, max_chars: int = TOOL_RESULT_MAX_CHARS) -
         if len(result_str) <= max_chars:
             return result_str
 
-    # Fallback: byte-level truncation at a safe UTF-8 boundary
-    raw = result_str.encode("utf-8")
-    if len(raw) <= max_chars - 20:
-        return result_str
-    # Slice at byte boundary, then decode dropping any incomplete trailing char
-    safe = raw[: max_chars - 20].decode("utf-8", errors="ignore")
-    return safe + "…(截断)"
+    # Keep whole scalar values. Never pass a cut number or broken JSON to the model.
+    summary = {"提示": "明细过长，省略部分字段，缺失项不可推算"}
+    if isinstance(result, dict):
+        for key, value in result.items():
+            if isinstance(value, (dict, list)) or key == "提示":
+                continue
+            if len(json.dumps({**summary, key: value}, ensure_ascii=False, default=str)) <= max_chars:
+                summary[key] = value
+    return json.dumps(summary, ensure_ascii=False, default=str)
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  Tool execution — sync (tests) + async (production)
-# ═══════════════════════════════════════════════════════════════════════════
+TOOL_TIMEOUTS = {"resolve_stock_code": 6, "get_market_data": 25, "get_valuation": 24,
+                 "get_financials": 35, "get_etf_info": 25, "get_industry": 24,
+                 "get_research": 14, "get_lhb_data": 20, "get_capital_flow": 28,
+                 "get_support_resistance": 22, "get_etf_performance": 22,
+                 "get_etf_holdings": 30, "role_play_investor": 32}
+
+
+def fresh_context(history):
+    """Preserve full history on disk. Pass only prior topics and observed identities."""
+    if len(history) <= 2:
+        return list(history)
+    topics = []
+    for item in history[:-1]:
+        if item.get("role") == "user":
+            topic = re.sub(r"(?<![0-9.])[+-]?(?![0-9]{6}(?![0-9.]))[0-9]+(?:[.][0-9]+)?%?", "…",
+                           str(item.get("content") or "")[:120])
+            topics.append(topic)
+        for snap in (item.get("_evidence") or {}).get("snapshots", []):
+            if re.fullmatch("[0-9]{6}", str(snap.get("code"))):
+                topics.append(snap["code"])
+    return [{"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "【历史话题，仅用于理解指代，重新取数】" + " / ".join(topics[-10:])},
+            history[-1]]
 
 
 def _tool_call_key(tc: dict) -> str:
@@ -548,7 +532,9 @@ def _tool_call_key(tc: dict) -> str:
     raw_args = fn.get("arguments") or "{}"
     try:
         args = json.loads(raw_args)
-    except (json.JSONDecodeError, TypeError):
+        if fn.get("name") in evidence.LABELS and isinstance(args, dict):
+            args = evidence.security_code(fn["name"], args)
+    except (ValueError, TypeError):
         args = raw_args
     return f"{fn.get('name')}|{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
 
@@ -660,16 +646,30 @@ async def _execute_tools_async(
         trace = []
         token = feed_cache.sources.set(trace)
         code = ""
+        ctx = current_run.get()
+        async def notify(status):
+            if ctx and ctx.notify:
+                await ctx.notify({"id": tc["id"], "name": name, "code": code,
+                                  "label": evidence.LABELS.get(name, name), "status": status})
         try:
             args = json.loads(tc["function"]["arguments"])
             if not fn:
                 raise ValueError("未知工具")
+            if name == "role_play_investor" and ctx:
+                facts = [{"代码": snap["code"], "数据日期": snap["as_of"], "字段": snap["fields"]}
+                         for snap in ctx.snapshots if snap["kind"] in ("实时行情", "历史行情", "历史数据")
+                         and "stale" not in snap["cache"]]
+                if not facts:
+                    raise ValueError("缺少可复核的评审依据")
+                args["stock_data"] = json.dumps(facts, ensure_ascii=False)
             if name in evidence.LABELS:
                 code = evidence.security_code(name, args)
                 args = {"code" if name.startswith("get_etf") else "ticker": code}
             # Bound each external tool independently so a slow source does not
             # hold up all parallel results. The overall run has its own deadline.
-            async with asyncio.timeout(6 if name == "resolve_stock_code" else 35):
+            await notify("执行中")
+            timeout = float(os.getenv("TIMEOUT_" + name.upper(), TOOL_TIMEOUTS.get(name, 35)))
+            async with asyncio.timeout(timeout):
                 if hasattr(fn, "ainvoke"):
                     result = await fn.ainvoke(args)
                 elif hasattr(fn, "invoke"):
@@ -684,8 +684,15 @@ async def _execute_tools_async(
             result = {"error": "工具调用失败，请检查参数和证券代码" if fn else "未知工具"}
         finally:
             feed_cache.sources.reset(token)
-        result = evidence.capture(name, code, result, trace)
+        try:
+            result = evidence.capture(name, code, result, trace)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            result = evidence.capture(name, code, {"error": "上游字段格式异常"}, trace)
         ok = not (isinstance(result, dict) and result.get("error"))
+        if isinstance(result, dict) and result.get("数据类型") in ("数据缺失", "接口故障"):
+            ok = False
+        warning = isinstance(result, dict) and result.get("核对提示")
+        await notify("失败" if not ok else "有提示" if warning else "完成")
         result_str = _truncate_tool_result(result)
         observability.METRICS.record_tool_call(
             name, (time.perf_counter() - started) * 1000, ok=ok
@@ -705,10 +712,15 @@ async def _execute_tools_async(
         pending_keys.add(key)
         pending.append(tc)
 
-    gathered = await asyncio.gather(
-        *[_invoke_one(tc) for tc in pending],
-        return_exceptions=True,
-    )
+    if len(pending) > 12:
+        for extra in pending[12:]:
+            resolved[_tool_call_key(extra)] = '{"error":"超出单轮工具上限，停止扩展查询"}'
+        pending = pending[:12]
+    # Investor review depends on actual evidence. It cannot race the data reads.
+    gathered = []
+    for review in (False, True):
+        batch = [tc for tc in pending if (tc["function"]["name"] == "role_play_investor") == review]
+        gathered.extend(await asyncio.gather(*map(_invoke_one, batch), return_exceptions=True))
 
     for item in gathered:
         if isinstance(item, BaseException):
@@ -758,7 +770,7 @@ async def _finish_with_refusal(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-async def analyze(user_message: str) -> dict[str, Any]:
+async def analyze(user_message: str, *, previous_question: str | None = None) -> dict[str, Any]:
     """一次性完整分析。"""
     if refusal := off_topic_reply(user_message):
         return {"thinking": [], "conclusion": refusal, "tools_used": []}
@@ -769,6 +781,10 @@ async def analyze(user_message: str) -> dict[str, Any]:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": user_message},
     ]
+
+    if previous_question:
+        messages.insert(1, {"role": "user", "content": previous_question})
+        messages = fresh_context(messages)
 
     plan_hint = ""
     if _needs_plan(messages):
@@ -781,12 +797,14 @@ async def analyze(user_message: str) -> dict[str, Any]:
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
+                hint += "\n\n⚠️ 仅复用已确认的证券代码，所有金融数据须在本次分析重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
-        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        response = await _call_llm_async(llm_messages, schemas_for(messages))
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
+        if response["choices"][0]["message"].get("tool_calls") and not new_tools:
+            break
 
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
@@ -819,7 +837,7 @@ async def _run_chat_loop(
     tools_used: list[str] = []
 
     history = list(messages)
-    messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    messages, compacted = await _compact_context_async(fresh_context(messages), max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
     original_length = len(messages)
     if compacted:
         thinking.append(
@@ -837,12 +855,14 @@ async def _run_chat_loop(
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
+                hint += "\n\n⚠️ 仅复用已确认的证券代码，所有金融数据须在本次分析重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
-        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        response = await _call_llm_async(llm_messages, schemas_for(messages))
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
+        if response["choices"][0]["message"].get("tool_calls") and not new_tools:
+            break
 
         if not response["choices"][0]["message"].get("tool_calls"):
             draft = response["choices"][0]["message"]["content"] or ""
@@ -989,7 +1009,7 @@ async def _run_chat_loop_stream(
 
     # ── Compaction ──
     history = list(messages)
-    messages, compacted = await _compact_context_async(messages, max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
+    messages, compacted = await _compact_context_async(fresh_context(messages), max_tool_rounds=MAX_TOOL_ROUNDS_KEPT)
     original_length = len(messages)
     if compacted:
         msg = (
@@ -1015,11 +1035,11 @@ async def _run_chat_loop_stream(
         if plan_hint and round_i == 0:
             hint = f"【按以下计划执行，勿向用户复述计划】\n{plan_hint}"
             if _session_has_stock_context(messages):
-                hint += "\n\n⚠️ 上下文已有该标的的代码和工具数据。可复用证券代码，涉及最新行情时须重新查询。"
+                hint += "\n\n⚠️ 仅复用已确认的证券代码，所有金融数据须在本次分析重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
 
-        yield _sse_event("progress", {"message": "正在整理数据和分析思路" if round_i else "正在选择数据来源"})
-        response = await _call_llm_async(llm_messages, TOOL_SCHEMAS)
+        yield _sse_event("progress", {"message": "模型正在分析工具结果" if round_i else "模型正在选择数据来源"})
+        response = await _call_llm_async(llm_messages, schemas_for(messages))
         calls = response["choices"][0]["message"].get("tool_calls") or []
         if calls:
             labels = {**evidence.LABELS, "resolve_stock_code": "证券代码", "role_play_investor": "投资人评审"}
@@ -1032,16 +1052,20 @@ async def _run_chat_loop_stream(
         # Emit reasoning / tool events
         for step in new_thinking:
             if step.startswith("💭 推理\n"):
-                yield _sse_event("reasoning", {"text": step[5:]})
+                yield _sse_event("reasoning", {"text": step.removeprefix("💭 推理\n")})
             elif step.startswith("🔧 "):
                 newline = step.index("\n") if "\n" in step else len(step)
-                tool_name = step[3:newline]
+                tool_name = step[len("🔧 "):newline]
                 yield _sse_event("tool_result", {
                     "name": tool_name,
                     "preview": step[newline + 1:][:300] if newline < len(step) else "",
                 })
 
         reply = response["choices"][0]
+        if reply["message"].get("tool_calls") and not new_tools:
+            yield _sse_event("progress", {"message": "重复请求已停止，整理现有依据"})
+            continue_final = await _call_llm_async(messages + [{"role": "user", "content": force_final_prompt}])
+            reply = continue_final["choices"][0]
         if not reply["message"].get("tool_calls"):
             if reply.get("finish_reason") not in (None, "stop"):
                 raise RuntimeError("Incomplete draft")

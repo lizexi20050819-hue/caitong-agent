@@ -22,7 +22,7 @@ const canSend = computed(() => input.value.trim().length > 0 && !loading.value)
 const statusLabel = computed(() => {
   if (loading.value) {
     if (!activeRun.value) return progress.value
-    const state = messages.value.at(-1)?.content ? progress.value : '已等待'
+    const state = progress.value
     return `${state} ${elapsed.value} 秒`
   }
   if (!activeConversationId.value) return '新对话'
@@ -35,6 +35,7 @@ const statusLabel = computed(() => {
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
+    signal: AbortSignal.timeout(20000),
     ...options,
     credentials: 'include',
     headers: {
@@ -134,11 +135,14 @@ function handleSSEEvent(eventType, data, msgIndex) {
     case 'progress':
       progress.value = data.message + '…'
       break
+    case 'tool_state':
+      msg.toolStates[data.id] = data
+      break
     case 'plan':
     case 'reasoning':
     case 'tool_result':
     case 'compacted':
-      msg.thinking.push(data.message || data.step || data.text || data.preview || '')
+      msg.thinking.push(eventType === 'tool_result' ? `🔧 ${data.name}\n${data.preview}` : data.message || data.step || data.text || '')
       break
     case 'delta':
       progress.value = '生成预览，数字待核对…'
@@ -208,7 +212,7 @@ async function follow(runId) {
   connection = controller
   const cursor = { value: 0 }
   const index = messages.value.length
-  messages.value.push({ role: 'assistant', content: '', thinking: [], toolsUsed: [] })
+  messages.value.push({ role: 'assistant', content: '', thinking: [], toolsUsed: [], toolStates: {} })
   let failures = 0
   while (!controller.signal.aborted) {
     const attempt = new AbortController()
@@ -270,7 +274,7 @@ async function submit(content) {
     try {
       run = await request('/api/runs', options)
     } catch (err) {
-      if (!(err instanceof TypeError)) throw err
+      if (!(err instanceof TypeError) && err.name !== 'TimeoutError') throw err
       run = await request('/api/runs', options)
     }
     activeConversationId.value = run.conversation_id
@@ -416,6 +420,11 @@ onMounted(async () => {
           />
           <p v-else class="message-content">{{ message.content }}</p>
 
+          <ul v-if="message.toolStates && Object.keys(message.toolStates).length" class="tool-status">
+            <li v-for="tool in message.toolStates" :key="tool.id">
+              {{ tool.label }} {{ tool.code }} · {{ tool.status }}
+            </li>
+          </ul>
           <ReportEvidence v-if="message.evidence?.snapshots?.length" :evidence="message.evidence" />
           <AgentSteps
             v-if="message.thinking?.length"

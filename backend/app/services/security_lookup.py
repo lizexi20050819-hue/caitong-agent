@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import time
+from .feed_cache import sources
 from functools import lru_cache
 
 import requests
@@ -13,7 +15,8 @@ from backend.app.services.fetchers.cache import CACHE
 def _version(file):
     path = utils._local_cache_path(file)
     try:
-        return path, os.stat(path).st_mtime_ns
+        stat = os.stat(path)
+        return path, stat.st_mtime_ns, stat.st_size, stat.st_ino
     except OSError:
         return path, None
 
@@ -41,6 +44,13 @@ def _directory(stock_version, fund_version):
     return records
 
 
+def _observe(host, state, at=None, status=None):
+    trace = sources.get()
+    if trace is not None:
+        trace.append({"host": host, "state": state, "fetched": at,
+                      "http": status if isinstance(status, int) else None})
+
+
 def _suggest(query):
     """One targeted public-symbol search, no paging, redirects, or retry loop."""
     if not re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9 *（）().-]{1,32}", query):
@@ -48,11 +58,13 @@ def _suggest(query):
     key = ("symbol-suggestion", query)
     hit, matches = CACHE.get(key)
     if hit:
-        return matches
+        _observe("smartbox.gtimg.cn", "memory", matches[0])
+        return matches[1]
     try:
         response = requests.get("https://smartbox.gtimg.cn/s3/", params={"q": query, "t": "all"},
                                 timeout=(1.5, 2.5), allow_redirects=False)
         response.raise_for_status()
+        _observe("smartbox.gtimg.cn", "live", time.time(), response.status_code)
         # The response is a quoted string assignment, not a script to execute.
         body = response.content.decode("gb18030").strip().rstrip(";")
         if not body.startswith("v_hint="):
@@ -61,6 +73,7 @@ def _suggest(query):
         if not isinstance(hint, str):
             return []
     except (requests.RequestException, ValueError):
+        _observe("smartbox.gtimg.cn", "missing")
         return []
     matches = []
     for row in hint.split("^")[:30]:
@@ -79,7 +92,7 @@ def _suggest(query):
             entry["type"] = category
         matches.append(entry)
     if matches:
-        CACHE.set(key, matches, 21600)
+        CACHE.set(key, (time.time(), matches), 21600)
     return matches
 
 
@@ -89,7 +102,11 @@ def resolve(name):
         return {"error": "请输入证券名称或六位代码"}
     records = _directory(_version("stock_list.json"), _version("fund_list.json"))
     if re.fullmatch("[0-9]{6}", query):
-        entry = records.get(query) or next(iter(_suggest(query)), None)
+        entry = records.get(query)
+        if entry:
+            _observe("本地证券名单", "memory")
+        else:
+            entry = next(iter(_suggest(query)), None)
         if entry:
             return {"matched": entry}
         return {"matched": {"code": query, "name": query, "security_type": "unknown"},
@@ -98,7 +115,9 @@ def resolve(name):
     needle = query.casefold()
     matches = [r for r in records.values() if needle in r["name"].casefold()]
     # Exchange prefixes like XD can truncate a name. Do not guess the missing characters.
-    if not matches:
+    if matches:
+        _observe("本地证券名单", "memory")
+    else:
         matches = _suggest(query)
     if not matches:
         return {"error": "暂时无法匹配证券名称，请提供六位代码"}

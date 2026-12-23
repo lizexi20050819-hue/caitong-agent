@@ -11,7 +11,6 @@ from typing import Any
 import requests
 
 from backend.app.services.fetchers.utils import (
-    _em_get, EM_DATACENTER,
     normalize_code, safe_fetch, _HEADERS, _TIMEOUT,
 )
 
@@ -32,6 +31,7 @@ def _fetch(code: str, stock_name: str) -> dict:
     # 1. News from eastmoney datacenter
     news = _fetch_em_news(code)
     out["news"] = news
+    out["warning"] = "新闻报表已停用，公告和热榜不参与评分"
 
     # 2. Announcements
     announcements = _fetch_em_announcements(code)
@@ -43,68 +43,21 @@ def _fetch(code: str, stock_name: str) -> dict:
     # 4. Sentiment score
     pos = sum(1 for n in news if n["sentiment"] == "positive")
     neg = sum(1 for n in news if n["sentiment"] == "negative")
-    score = round(pos / (pos + neg) * 100, 1) if (pos + neg) > 0 else 50.0
+    score = round(pos / (pos + neg) * 100, 1) if (pos + neg) > 0 else None
     out["sentiment_score"] = score
-    out["sentiment_verdict"] = "偏乐观" if score >= 60 else "偏悲观" if score <= 40 else "中性"
-    out["_status"] = "ok"
+    out["sentiment_verdict"] = "数据不足" if score is None else "偏乐观" if score >= 60 else "偏悲观" if score <= 40 else "中性"
+    out["_status"] = "ok" if news else "partial" if announcements else "failed"
     return out
 
 
-def _fetch_em_news(code: str) -> list[dict]:
-    """Fetch news from eastmoney."""
-    news = []
-    try:
-        filter_str = f'(SECURITY_CODE="{code}")'
-        resp = _em_get(EM_DATACENTER, params={
-            "reportName": "RPT_STOCK_NEWS",
-            "columns": "ALL",
-            "filter": filter_str,
-            "pageNumber": "1",
-            "pageSize": "30",
-            "sortTypes": "-1",
-            "sortColumns": "PUB_DATE",
-            "source": "WEB",
-            "client": "WEB",
-        })
-        if resp and resp.get("success"):
-            for item in (resp.get("result") or {}).get("data") or []:
-                title = str(item.get("NEWS_TITLE", ""))
-                news.append({
-                    "title": title[:120],
-                    "time": str(item.get("PUB_DATE", "")),
-                    "sentiment": _simple_sentiment(title),
-                })
-    except Exception:
-        pass
-    return news
+def _fetch_em_news(code):
+    # Retired report returned business code 9501. Announcements are not news.
+    return []
 
 
-def _fetch_em_announcements(code: str) -> list[dict]:
-    """Fetch announcements from eastmoney."""
-    announcements = []
-    try:
-        filter_str = f'(SECURITY_CODE="{code}")'
-        resp = _em_get(EM_DATACENTER, params={
-            "reportName": "RPT_NOTICE_INFO",
-            "columns": "ALL",
-            "filter": filter_str,
-            "pageNumber": "1",
-            "pageSize": "10",
-            "sortTypes": "-1",
-            "sortColumns": "NOTICE_DATE",
-            "source": "WEB",
-            "client": "WEB",
-        })
-        if resp and resp.get("success"):
-            for item in (resp.get("result") or {}).get("data") or []:
-                announcements.append({
-                    "title": str(item.get("NOTICE_TITLE", ""))[:120],
-                    "date": str(item.get("NOTICE_DATE", "")),
-                    "type": str(item.get("NOTICE_TYPE", "")),
-                })
-    except Exception:
-        pass
-    return announcements
+def _fetch_em_announcements(code):
+    from .fetch_events import notices
+    return notices(code)
 
 
 def _simple_sentiment(text: str) -> str:
@@ -117,22 +70,26 @@ def _simple_sentiment(text: str) -> str:
 
 def _fetch_hot_trends(stock_name: str) -> dict:
     if not stock_name:
-        return {"hits": 0, "mentions": [], "verdict": "未提供股票名称"}
+        return {"hits": None, "mentions": [], "verdict": "未提供股票名称"}
     mentions = []
+    checked = 0
     for platform, fetcher in [("weibo", _weibo_hot), ("zhihu", _zhihu_hot),
                                ("baidu", _baidu_hot), ("bilibili", _bilibili_hot)]:
         try:
-            for item in fetcher():
+            items = fetcher()
+            if items:
+                checked += 1
+            for item in items:
                 if _match_name(stock_name, item.get("title", "")):
                     mentions.append({"platform": platform, "rank": item.get("rank"),
                                      "title": item["title"][:100]})
         except Exception:
             continue
     return {
-        "hits": len(mentions),
-        "platforms_checked": 4,
+        "hits": len(mentions) if checked else None,
+        "platforms_checked": checked,
         "mentions": mentions,
-        "verdict": "多平台热搜" if len(mentions) >= 3 else "部分平台关注" if mentions else "无热搜提及",
+        "verdict": "多平台热搜" if len(mentions) >= 3 else "部分平台关注" if mentions else "已查平台未见提及" if checked else "无数据",
     }
 
 
@@ -140,8 +97,6 @@ def _match_name(name: str, title: str) -> bool:
     if not name or len(name) < 2:
         return False
     if name in title:
-        return True
-    if len(name) >= 4 and name[-2:] in title:
         return True
     return False
 
@@ -167,23 +122,27 @@ def _cached(key: str, fetcher, ttl=300):
 
 def _weibo_hot_raw():
     r = requests.get("https://weibo.com/ajax/side/hotSearch", headers=_HEADERS, timeout=_TIMEOUT)
+    r.raise_for_status()
     return [{"rank": i + 1, "title": d.get("word", "")}
             for i, d in enumerate(r.json().get("data", {}).get("realtime", [])[:30])]
 
 def _zhihu_hot_raw():
     r = requests.get("https://www.zhihu.com/api/v3/feed/topstory/hot-list-web?limit=30",
                      headers=_HEADERS, timeout=_TIMEOUT)
+    r.raise_for_status()
     return [{"rank": i + 1, "title": d.get("target", {}).get("title", "")}
             for i, d in enumerate(r.json().get("data", []))]
 
 def _baidu_hot_raw():
     r = requests.get("https://top.baidu.com/board?tab=realtime", headers=_HEADERS, timeout=_TIMEOUT)
+    r.raise_for_status()
     return [{"rank": d.get("index"), "title": d.get("word", "")}
             for d in r.json().get("data", {}).get("cards", [{}])[0].get("content", [])[:30]
             if d.get("word")]
 
 def _bilibili_hot_raw():
     r = requests.get("https://s.search.bilibili.com/main/hotword", headers=_HEADERS, timeout=_TIMEOUT)
+    r.raise_for_status()
     return [{"rank": i + 1, "title": d.get("keyword", "")}
             for i, d in enumerate(r.json().get("list", [])[:30])]
 

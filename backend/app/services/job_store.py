@@ -1,4 +1,6 @@
 """PostgreSQL is authoritative. Redis delivery may be duplicated or interrupted."""
+from datetime import datetime, timedelta
+from .feed_cache import CN
 import hashlib
 import json
 import time
@@ -10,7 +12,7 @@ from fastapi import HTTPException
 
 from backend.app import config
 from backend.app.api.limits import admit, consume
-from backend.app.db import Conversation, Job, Message, ModelCall, Run, RunEvent, session
+from backend.app.db import CallBilling, Conversation, Job, Message, ModelCall, Run, RunEvent, session
 from backend.app.services.session_store import _store, session_status
 
 
@@ -168,14 +170,38 @@ def sweep(include_queue=True):
         return queued
 
 
-def usage(db, rid):
+def _usage(db, *conditions):
     row = db.execute(sa.select(
-        sa.func.count(), sa.func.count(ModelCall.input_tokens),
+        sa.func.count(), sa.func.count(ModelCall.estimated_cny),
         sa.func.sum(ModelCall.input_tokens), sa.func.sum(ModelCall.output_tokens),
-        sa.func.sum(ModelCall.estimated_cny)
-    ).where(ModelCall.run_id == rid)).one()
-    return {"calls": row[0], "unreported": row[0]-row[1], "input_tokens": row[2] or 0,
-            "output_tokens": row[3] or 0, "estimated_cny": float(row[4] or 0)}
+        sa.func.sum(ModelCall.estimated_cny), sa.func.sum(CallBilling.cache_hit),
+        sa.func.sum(CallBilling.cache_miss), sa.func.count(CallBilling.cache_hit)
+    ).select_from(ModelCall).join(Run, Run.id == ModelCall.run_id)
+        .outerjoin(CallBilling, CallBilling.call_id == ModelCall.id).where(*conditions)).one()
+    totals = {"calls": row[0], "unreported": row[0]-row[1], "input_tokens": row[2] or 0,
+              "output_tokens": row[3] or 0, "estimated_cny": float(row[4] or 0)}
+    if row[7]:
+        totals.update(cache_hit_tokens=row[5], cache_miss_tokens=row[6], cache_unknown_calls=row[0]-row[7])
+    return totals
+
+
+def usage(db, rid):
+    return _usage(db, ModelCall.run_id == rid)
+
+
+def daily_usage():
+    start = datetime.now(CN).replace(hour=0, minute=0, second=0, microsecond=0)
+    with session() as db:
+        return {"date": str(start.date()), **_usage(db, ModelCall.created >= start.timestamp(),
+                ModelCall.created < (start + timedelta(days=1)).timestamp())}
+
+
+def owner_usage(owner, day=None):
+    start = datetime.combine(day or datetime.now(CN).date(), datetime.min.time(), CN)
+    with session() as db:
+        return {"date": str(start.date()), "total": _usage(db, Run.owner == owner),
+                "daily": _usage(db, Run.owner == owner, ModelCall.created >= start.timestamp(),
+                                ModelCall.created < (start + timedelta(days=1)).timestamp())}
 
 
 def describe(owner, rid):

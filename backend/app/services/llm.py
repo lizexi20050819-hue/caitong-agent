@@ -16,7 +16,7 @@ import time
 from backend.app.services import observability
 from backend.app.services.feed_cache import CN
 from backend.app.services.run_context import current_run
-from backend.app.db import ModelCall, session
+from backend.app.db import CallBilling, ModelCall, session
 from typing import Any, AsyncGenerator
 
 from dotenv import load_dotenv
@@ -107,39 +107,72 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+def billing_period(model, now):
+    if os.getenv("LLM_PROVIDER", "deepseek").lower() != "deepseek" or model not in (
+            "deepseek-flash", "deepseek-v4-flash", "deepseek-pro", "deepseek-v4-pro"):
+        return "flat"
+    from .trading import CLOSED
+    day = now.date()
+    holiday = day.isoformat() in os.getenv("LLM_HOLIDAYS", "").split(",") or any(
+        a <= day.month * 100 + day.day <= b for a, b in CLOSED.get(day.year, ()))
+    peak = not holiday and now.weekday() < 5 and (9 <= now.hour < 12 or 14 <= now.hour < 18)
+    return "peak" if peak else "off_peak"
+
+
+def cache_usage(usage, count):
+    details = usage.get("prompt_tokens_details")
+    hit = usage.get("prompt_cache_hit_tokens", details.get("cached_tokens") if isinstance(details, dict) else None)
+    miss = usage.get("prompt_cache_miss_tokens")
+    if hit is None and type(miss) is int:
+        hit = count - miss
+    if type(hit) is not int or not 0 <= hit <= count or (miss is not None and miss != count - hit):
+        return None, None
+    return hit, count - hit
+
+
 def estimate(model, tokens, usage, now):
     """Use the published Flash schedule, or flat configured rates for other models."""
     price = observability._price_per_million
-    flash = model == "deepseek-flash" and os.getenv("LLM_PROVIDER", "deepseek").lower() == "deepseek"
-    rate_in = Decimal(str(price("LLM_PRICE_INPUT_PER_M", 2)))
-    rate_out = Decimal(str(price("LLM_PRICE_OUTPUT_PER_M", 8)))
-    rate_hit = Decimal(str(price("LLM_PRICE_CACHED_PER_M", 0.04))) if flash else rate_in
-    hit = usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
-    cached = min(tokens[0], max(0, hit)) if isinstance(hit, int) else 0
-    holiday = now.date().isoformat() in os.getenv("LLM_HOLIDAYS", "").split(",")
-    peak = not holiday and now.weekday() < 5 and (9 <= now.hour < 12 or 14 <= now.hour < 18)
+    period = billing_period(model, now)
+    pro = period != "flat" and model.endswith("-pro")
+    prefix = "LLM_PRO_PRICE_" if pro else "LLM_PRICE_"
+    rate_in = Decimal(str(price(prefix + "INPUT_PER_M", 9 if pro else 2)))
+    rate_out = Decimal(str(price(prefix + "OUTPUT_PER_M", 27 if pro else 8)))
+    rate_hit = Decimal(str(price(prefix + "CACHED_PER_M", .30 if pro else .04))) if period != "flat" else rate_in
+    cached = cache_usage(usage, tokens[0])[0] or 0
     total = (tokens[0] - cached) * rate_in + cached * rate_hit + tokens[1] * rate_out
-    return total / (2000000 if flash and not peak else 1000000), cached
+    return total / (2000000 if period == "off_peak" else 1000000), cached
 
 
 def _account(model, operation, started, payload, ok):
     duration = (time.perf_counter() - started) * 1000
-    tokens = observability.usage_from_response(payload)
-    reported = payload.get("usage") or {}
-    known = (any(k in reported for k in ("prompt_tokens", "input_tokens")) and
-             any(k in reported for k in ("completion_tokens", "output_tokens")))
-    cost, hit = estimate(model, tokens, reported, datetime.now(CN)) if known else (None, 0)
+    reported = payload.get("usage") if isinstance(payload, dict) else None
+    reported = reported if isinstance(reported, dict) else {}
+    now = datetime.now(CN)
+    supplied = [reported.get(a, reported.get(b)) for a, b in
+                (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"))]
+    known = all(type(n) is int and 0 <= n < 2**31 for n in supplied)
+    tokens = tuple(supplied) if known else (0, 0)
+    cost, hit = estimate(model, tokens, reported, now) if known else (None, 0)
     observability.METRICS.record_llm_call(duration, *tokens, ok=ok, cost=float(cost or 0), cached=hit)
     ctx = current_run.get()
     if ctx is None:
         return
     ctx.tokens += sum(tokens)
     ctx.cost += float(cost or 0)
+    if ctx.cost >= float(os.getenv("RUN_COST_CNY", "2")) * .8:
+        logger.warning("Run %s reached 80%% of estimated cost budget", ctx.id)
+        ctx.cost_warning = True
     with session() as db, db.begin():
-        db.add(ModelCall(run_id=ctx.id, model=model, operation=operation, created=time.time(),
+        call = ModelCall(run_id=ctx.id, model=model, operation=operation, created=now.timestamp(),
                          duration_ms=round(duration), success=ok,
                          input_tokens=tokens[0] if known else None,
-                         output_tokens=tokens[1] if known else None, estimated_cny=cost))
+                         output_tokens=tokens[1] if known else None, estimated_cny=cost)
+        db.add(call)
+        db.flush()
+        cached, missed = cache_usage(reported, tokens[0]) if known else (None, None)
+        db.add(CallBilling(call_id=call.id, cache_hit=cached, cache_miss=missed,
+                           period=billing_period(model, now)))
 
 
 def complete(messages, tools=None):
@@ -159,7 +192,9 @@ async def complete_async(messages, tools=None, *, temperature=0.3, max_tokens=40
     url, headers, body = _request(messages, tools, temperature, max_tokens)
     started, response = time.perf_counter(), None
     try:
-        resp = await get_async_http().post(url, headers=headers, json=body, timeout=timeout)
+        timeout = min(timeout, float(os.getenv("LLM_TIMEOUT_SECONDS", "120")))
+        async with asyncio.timeout(timeout):
+            resp = await get_async_http().post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
         response = resp.json()
         return response
@@ -173,7 +208,8 @@ async def async_stream_llm(messages, tools=None) -> AsyncGenerator[dict[str, Any
     payload.update(stream=True, stream_options={"include_usage": True})
     started, usage, complete = time.perf_counter(), {}, False
     try:
-        async with get_async_http().stream("POST", url, headers=headers, json=payload) as resp:
+        async with (asyncio.timeout(float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))),
+                    get_async_http().stream("POST", url, headers=headers, json=payload) as resp):
             resp.raise_for_status()
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data: "):

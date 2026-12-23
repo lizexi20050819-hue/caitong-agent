@@ -18,7 +18,8 @@ COPY backend/ ./backend/
 COPY alembic.ini ./
 COPY scripts/migrate_sessions.py scripts/audit_feeds.py ./scripts/
 
-ENV PYTHONPATH=/app
+ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN python -c "from backend.app.services import tools; assert len(tools.TOOL_MAP) == 13"
 EXPOSE 8001
 
 CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8001"]

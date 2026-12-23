@@ -92,6 +92,7 @@ def metrics(request: Request):
     if not config.METRICS_TOKEN or not secrets.compare_digest(
             request.headers.get("authorization", "").encode(), f"Bearer {config.METRICS_TOKEN}".encode()):
         raise HTTPException(403, "无访问权限")
+    from backend.app.services.job_store import daily_usage
     if config.REDIS_URL:
         import json
         from redis import Redis, RedisError
@@ -103,5 +104,7 @@ def metrics(request: Request):
             raise HTTPException(503, "Redis 未就绪") from None
         if not data:
             raise HTTPException(503, "Worker 未就绪")
-        return json.loads(data)
-    return {"agent": observability.snapshot(), "cache": cache_stats(), "circuit_breakers": breaker_stats()}
+        stats = json.loads(data)
+        stats["agent"]["daily_usage"] = daily_usage()
+        return stats
+    return {"agent": {**observability.snapshot(), "daily_usage": daily_usage()}, "cache": cache_stats(), "circuit_breakers": breaker_stats()}

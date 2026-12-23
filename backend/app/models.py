@@ -16,6 +16,8 @@ class MarketSnapshot(BaseModel):
     daily_change_pct: float | None = None
     market_cap: float | None = None
     pe_ttm: float | None = None
+    pe_static: float | None = None
+    pe_dynamic: float | None = None
     pb: float | None = None
     roe: float | None = None
     data_points: int = 0

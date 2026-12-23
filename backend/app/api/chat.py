@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date
 import json
 import time
 from typing import Annotated
@@ -53,6 +54,11 @@ async def create_run(request: Request, body: RunRequest, owner: Owner):
         raise HTTPException(422, "请提供提问或待回复的对话")
     rid = await submit(request, owner, body.conversation_id, body.message, "stream")
     return await asyncio.to_thread(store.describe, owner, rid)
+
+
+@router.get("/usage")
+def usage(owner: Owner, day: date | None = None):
+    return store.owner_usage(owner, day)
 
 
 @router.get("/runs/{rid}")

@@ -572,3 +572,6 @@ button:disabled {
   padding: 8px 12px;
 }
 .run-actions button:last-child { color: #a52923; }
+
+.tool-status { display:flex; flex-wrap:wrap; gap:8px 18px; list-style:none;
+  padding:0; font-size:13px; color:#355470; }

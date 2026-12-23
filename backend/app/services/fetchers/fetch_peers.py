@@ -1,142 +1,46 @@
-"""Dimension 4 · A-share 同业对标 — 同行业公司 PE/PB 分位对比.
+"""Same-day peer multiples from the same board as the target."""
+from statistics import median
 
-Data: eastmoney push2 API.
-"""
-
-from __future__ import annotations
-
-import logging
-from typing import Any
-
-import numpy as np
-import requests
-
-from backend.app.services.fetchers.utils import (
-    _em_get, EM_PUSH2, EM_UT, eastmoney_secid,
-    normalize_code, safe_fetch, to_num, _HEADERS,
-)
-
-logger = logging.getLogger(__name__)
+from .fetch_valuation import history, valuation_rows
+from .utils import normalize_code, safe_fetch, to_num
 
 
-def fetch_peers(ticker: str, industry: str = "", top_n: int = 10) -> dict[str, Any]:
-    code = normalize_code(ticker)
-    return safe_fetch(lambda: _fetch(code, industry, top_n), default={})
+def fetch_peers(ticker, industry="", top_n=10):
+    return safe_fetch(lambda: _fetch(normalize_code(ticker), industry, top_n))
 
 
-def _fetch(code: str, industry: str, top_n: int) -> dict:
-    out: dict[str, Any] = {}
+def _metrics(row):
+    return {"code": row["SECURITY_CODE"], "name": row.get("SECURITY_NAME_ABBR"),
+            "price": to_num(row.get("CLOSE_PRICE")), "market_cap": to_num(row.get("TOTAL_MARKET_CAP")),
+            "pe_ttm": to_num(row.get("PE_TTM")), "pb": to_num(row.get("PB_MRQ")),
+            "daily_change_pct": to_num(row.get("CHANGE_RATE"))}
 
-    # 1. Target metrics from eastmoney push2
-    target = _em_stock_metrics(code)
-    out["target"] = target
 
-    # 2. Find industry from eastmoney if not provided
-    if not industry:
-        industry = _em_get_industry(code)
-
-    if not industry:
-        out["peers"] = []
-        out["peer_count"] = 0
-        out["_status"] = "ok"
-        return out
-
-    # 3. Get peer list from eastmoney clist filtered by industry
-    peer_codes = _em_industry_peers(industry, exclude=code)
-    if not peer_codes:
-        out["peers"] = []
-        out["peer_count"] = 0
-        out["_status"] = "ok"
-        return out
-
-    # 4. Get metrics for each peer (limit to 20)
-    peer_metrics = []
-    for pc in peer_codes[:20]:
-        m = _em_stock_metrics(pc)
-        if m.get("name"):
-            peer_metrics.append({"code": pc, **m})
-
-    # 5. PE/PB percentiles
-    if target.get("pe_ttm"):
-        pe_vals = sorted([p["pe_ttm"] for p in peer_metrics if p.get("pe_ttm") and p["pe_ttm"] > 0])
-        if pe_vals and target["pe_ttm"] > 0:
-            rank = sum(1 for v in pe_vals if v < target["pe_ttm"])
-            out["pe_percentile"] = round(rank / len(pe_vals) * 100, 1)
-            out["pe_median"] = round(float(np.median(pe_vals)), 2)
-
-    if target.get("pb"):
-        pb_vals = sorted([p["pb"] for p in peer_metrics if p.get("pb") and p["pb"] > 0])
-        if pb_vals and target["pb"] > 0:
-            rank = sum(1 for v in pb_vals if v < target["pb"])
-            out["pb_percentile"] = round(rank / len(pb_vals) * 100, 1)
-            out["pb_median"] = round(float(np.median(pb_vals)), 2)
-
-    peer_metrics.sort(key=lambda p: p.get("market_cap") or 0, reverse=True)
-    out["peers"] = peer_metrics[:top_n]
-    out["peer_count"] = len(peer_metrics)
-    out["_status"] = "ok"
+def _fetch(code, industry, top_n):
+    dates = history(code)
+    out = {"_status": "failed", "peers": [], "peer_count": None, "pb_basis": "MRQ"}
+    if not dates:
+        return {**out, "_error": "缺少估值截面"}
+    day = max(dates)
+    target = dates[day]
+    board = str(target.get("BOARD_CODE") or "")
+    out.update(target=_metrics(target), as_of=str(day), industry=target.get("BOARD_NAME"))
+    if not board.isdigit() or (industry and industry not in (board, out["industry"])):
+        return {**out, "_error": "行业代码不匹配"}
+    rows, count = valuation_rows(f"""(BOARD_CODE="{board}")(TRADE_DATE='{day}')""", "TOTAL_MARKET_CAP")
+    cohort = {r["SECURITY_CODE"]: _metrics(r) for r in rows if r.get("SECURITY_CODE")
+              and str(r.get("BOARD_CODE")) == board and str(r.get("TRADE_DATE"))[:10] == str(day)}
+    if len(rows) != count or len(cohort) != count or code not in cohort:
+        return {**out, "_error": "同日行业成分不完整"}
+    cohort.pop(code)
+    peers = list(cohort.values())
+    for name, key in (("pe", "pe_ttm"), ("pb", "pb")):
+        values = [r[key] for r in peers if (r[key] or 0) > 0]
+        current = out["target"][key]
+        out[name + "_count"] = len(values)
+        if values:
+            out[name + "_median"] = round(median(values), 2)
+        if len(values) >= 10 and current and current > 0:
+            out[name + "_percentile"] = round(100 * sum(v < current for v in values) / len(values), 1)
+    out.update(peers=peers[:max(0, top_n)], peer_count=len(peers), _status="ok")
     return out
-
-
-def _em_get_industry(code: str) -> str | None:
-    """Get industry name from eastmoney push2 stock info."""
-    try:
-        secid = eastmoney_secid(code)
-        resp = _em_get(f"{EM_PUSH2}/stock/get", params={
-            "secid": secid, "fields": "f127", "ut": EM_UT,
-        })
-        data = (resp or {}).get("data") or {}
-        ind = data.get("f127", "")
-        return str(ind).strip() if ind else None
-    except Exception:
-        return None
-
-
-def _em_industry_peers(industry: str, exclude: str = "", limit: int = 50) -> list[str]:
-    """Get peer stock codes in the same industry from eastmoney clist."""
-    codes = []
-    try:
-        params = {
-            "pn": "1", "pz": str(limit),
-            "po": "1", "np": "1",
-            "ut": EM_UT,
-            "fltt": "2", "invt": "2",
-            "fid": "f20",
-            "fs": f"b:{industry}",
-            "fields": "f12",
-        }
-        resp = _em_get(f"{EM_PUSH2}/clist/get", params=params)
-        if resp:
-            items = (resp.get("data") or {}).get("diff") or []
-            for item in items:
-                c = str(item.get("f12", "")).strip()
-                if c and c != exclude:
-                    codes.append(c)
-    except Exception:
-        pass
-    return codes
-
-
-def _em_stock_metrics(code: str) -> dict[str, Any]:
-    """Get brief metrics via eastmoney push2."""
-    try:
-        secid = eastmoney_secid(code)
-        url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f57,f58,f43,f164,f167,f116,f170&ut={EM_UT}"
-        r = requests.get(url, timeout=8, proxies={"http": None, "https": None}, headers=_HEADERS)
-        data = (r.json().get("data") or {})
-
-        def _pe(v):
-            n = to_num(v)
-            return round(n / 100, 2) if n is not None else None
-
-        name = data.get("f58", code)
-        return {
-            "name": name if name and not name.isdigit() else code,
-            "price": _pe(data.get("f43")),
-            "pe_ttm": _pe(data.get("f164")),
-            "pb": _pe(data.get("f167")),
-            "market_cap": to_num(data.get("f116")),
-            "daily_change_pct": to_num(data.get("f170")),
-        }
-    except Exception:
-        return {"name": code, "price": None, "pe_ttm": None, "pb": None, "market_cap": None}

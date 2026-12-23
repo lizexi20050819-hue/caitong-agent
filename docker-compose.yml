@@ -22,6 +22,21 @@ services:
       - USER_DAILY_RUNS=${USER_DAILY_RUNS:-50}
       - MAX_ACTIVE_RUNS=${MAX_ACTIVE_RUNS:-2}
       - FORWARDED_ALLOW_IPS=*
+      - LLM_TIMEOUT_SECONDS=${LLM_TIMEOUT_SECONDS:-120}
+      - LLM_PRO_PRICE_INPUT_PER_M=${LLM_PRO_PRICE_INPUT_PER_M:-9}
+      - LLM_PRO_PRICE_OUTPUT_PER_M=${LLM_PRO_PRICE_OUTPUT_PER_M:-27}
+      - LLM_PRO_PRICE_CACHED_PER_M=${LLM_PRO_PRICE_CACHED_PER_M:-0.3}
+      - MARKET_CALENDAR_YEARS=${MARKET_CALENDAR_YEARS:-}
+      - MARKET_CLOSED_DATES=${MARKET_CLOSED_DATES:-}
+      - RUN_TIMEOUT_SECONDS=${RUN_TIMEOUT_SECONDS:-900}
+      - LLM_PRICE_CACHED_PER_M=${LLM_PRICE_CACHED_PER_M:-0.04}
+      - LLM_PRICE_INPUT_PER_M=${LLM_PRICE_INPUT_PER_M:-2}
+      - LLM_PRICE_OUTPUT_PER_M=${LLM_PRICE_OUTPUT_PER_M:-8}
+      - LLM_HOLIDAYS=${LLM_HOLIDAYS:-}
+      - RUN_LLM_CALLS=${RUN_LLM_CALLS:-24}
+      - RUN_TOKEN_LIMIT=${RUN_TOKEN_LIMIT:-200000}
+      - RUN_COST_CNY=${RUN_COST_CNY:-2}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-https://api.openai.com/v1}
       - SESSION_DB_PATH=/app/data/sessions.db
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=4)"]
@@ -38,6 +53,11 @@ services:
     build:
       context: ./frontend-vue
     container_name: caitong-frontend
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     restart: always
     ports:
       - "${FRONTEND_BIND:-80}:80"                        # 仅前端对外暴露

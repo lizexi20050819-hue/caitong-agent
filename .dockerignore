@@ -31,3 +31,8 @@ pytest-of-kongd/
 data-gym-cache/
 .env.*
 *.db*
+
+**/*.db*
+**/.env
+**/.env.*
+**/__pycache__

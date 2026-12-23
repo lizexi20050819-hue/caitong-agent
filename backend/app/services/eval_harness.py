@@ -29,17 +29,17 @@ REQUIRED_FIELDS = ("id", "query", "expected_tools")
 # Contract mode uses it to catch typos like "ROE" instead of "ROE(%)".
 TOOL_FIELDS: dict[str, set[str]] = {
     "resolve_stock_code": {"matched", "candidates"},
-    "get_market_data": {"最新价", "PE(TTM)", "PB", "涨跌幅%", "数据点数"},
+    "get_market_data": {"最新价", "PE(TTM)", "PB", "涨跌幅%", "数据点数", "动态市盈率", "静态市盈率", "交易状态"},
     "get_financials": {
         "ROE(%)", "净利率(%)", "毛利率(%)", "资产负债率(%)", "营收增速(%)",
-        "ROIC(%)", "股息率(%)",
+        "归母净利润增速(%)", "ROIC(%)", "股息率(%)",
     },
     "get_valuation": {"PE(TTM)", "PB(MRQ)", "PB", "PE_当前分位(%)", "PB_当前分位(%)"},
-    "get_industry": {"行业", "行业内公司数", "行业PE中位数", "行业内市值排名", "行业PE均值"},
+    "get_industry": {"行业", "行业内公司数", "行业PE中位数", "行业PE样本数", "行业内市值排名", "行业PE均值"},
     "get_capital_flow": {
-        "主力净流入_5日(万)", "主力净流入_20日(万)", "北向持股比例(%)",
+        "主力净流入_5日(万)", "主力净流入_20日(万)", "香港中央结算持流通股比例(%)",
     },
-    "get_support_resistance": {"最新价", "支撑位", "阻力位", "均线", "布林带"},
+    "get_support_resistance": {"复权收盘价", "支撑位", "阻力位", "均线", "布林带"},
     "get_research": {"覆盖券商数", "共识评级", "盈利预测"},
     "get_lhb_data": {"近30日上榜次数", "最近上榜日期"},
     "get_etf_info": {"最新价", "净值(IOPV)", "折溢价率(%)"},
@@ -100,6 +100,8 @@ def validate_contract(
             elif not sample[field]:
                 errors.append(f"{sid}: 字段 {field} 不能为空")
 
+        if sample.get("needs_context") and not str(sample.get("previous_question") or "").strip():
+            errors.append(f"{sid}: 追问缺少 previous_question")
         sample_id = sample.get("id")
         if sample_id:
             if sample_id in seen_ids:

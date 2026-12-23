@@ -27,10 +27,14 @@ def migrate(path):
                 tables = set(sa.inspect(conn).get_table_names())
                 added = {"jobs", "run_events", "llm_calls"}
                 for table in Base.metadata.sorted_tables:
+                    if table.name == "llm_billing" and table.name not in tables:
+                        continue
                     if table.name in added and tables.isdisjoint(added):
                         continue  # Phase 1 snapshot
                     for rows in conn.execute(sa.select(table)).mappings().partitions(500):
                         db.execute(table.insert(), [dict(row) for row in rows])
+                db.execute(sa.text("SELECT setval(pg_get_serial_sequence('llm_calls','id'), "
+                                   "COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM llm_calls"))
                 db.add(LegacyImport(id=marker))
                 return db.scalar(sa.select(sa.func.count()).select_from(Conversation))
             return import_legacy(db, conn)
