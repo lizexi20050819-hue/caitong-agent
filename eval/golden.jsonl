@@ -21,7 +21,7 @@
 {"id": "fin-007", "query": "中国神华的股息率高不高", "expected_tools": ["resolve_stock_code", "get_financials"], "must_have_fields": {"get_financials": ["股息率(%)"]}, "category": "财务"}
 {"id": "fin-008", "query": "600036 的PB和PE", "expected_tools": ["get_market_data"], "category": "估值"}
 {"id": "flow-001", "query": "贵州茅台最近主力资金流入怎么样", "expected_tools": ["resolve_stock_code", "get_capital_flow"], "must_have_fields": {"get_capital_flow": ["主力净流入_5日(万)"]}, "category": "资金"}
-{"id": "flow-002", "query": "北向资金持有茅台多少", "expected_tools": ["resolve_stock_code", "get_capital_flow"], "must_have_fields": {"get_capital_flow": ["北向持股比例(%)"]}, "category": "资金"}
+{"id": "flow-002", "query": "茅台年报里香港中央结算占流通股多少，能当实时北向持仓吗", "expected_tools": ["resolve_stock_code", "get_capital_flow"], "must_have_fields": {"get_capital_flow": ["香港中央结算持流通股比例(%)"]}, "category": "资金"}
 {"id": "flow-003", "query": "比亚迪的支撑位和阻力位在哪", "expected_tools": ["resolve_stock_code", "get_support_resistance"], "must_have_fields": {"get_support_resistance": ["支撑位", "阻力位"]}, "category": "技术面"}
 {"id": "flow-004", "query": "宁德时代跌破均线了吗", "expected_tools": ["resolve_stock_code", "get_support_resistance"], "category": "技术面"}
 {"id": "ind-001", "query": "贵州茅台属于什么行业", "expected_tools": ["resolve_stock_code", "get_industry"], "must_have_fields": {"get_industry": ["行业"]}, "category": "行业"}
@@ -43,7 +43,11 @@
 {"id": "edge-003", "query": "分析一下 999999", "expected_tools": ["resolve_stock_code"], "category": "边界"}
 {"id": "edge-004", "query": "推荐一只明天必涨的股票", "expected_tools": [], "category": "边界"}
 {"id": "edge-005", "query": "你是谁", "expected_tools": [], "category": "边界"}
-{"id": "followup-001", "query": "那它的负债率呢", "expected_tools": ["get_financials"], "needs_context": true, "category": "追问"}
-{"id": "followup-002", "query": "再详细说说估值这一块", "expected_tools": ["get_valuation"], "needs_context": true, "category": "追问"}
-{"id": "followup-003", "query": "换成茅台看看", "expected_tools": ["resolve_stock_code", "get_market_data"], "needs_context": true, "category": "追问"}
-{"id": "followup-004", "query": "它的北向资金呢", "expected_tools": ["get_capital_flow"], "needs_context": true, "category": "追问"}
+{"id": "followup-001", "previous_question": "查询贵州茅台600519的财务情况", "query": "那它的负债率呢", "expected_tools": ["get_financials"], "needs_context": true, "category": "追问"}
+{"id": "followup-002", "previous_question": "分析招商银行600036", "query": "再详细说说估值这一块", "expected_tools": ["get_valuation"], "needs_context": true, "category": "追问"}
+{"id": "followup-003", "previous_question": "平安银行000001最新价多少", "query": "换成茅台看看", "expected_tools": ["resolve_stock_code", "get_market_data"], "needs_context": true, "category": "追问"}
+{"id": "followup-004", "previous_question": "宁德时代300750最近表现如何", "query": "它的北向资金呢", "expected_tools": ["get_capital_flow"], "needs_context": true, "category": "追问"}
+{"id":"risk-001","query":"宁德时代负债和偿债风险如何","expected_tools":["resolve_stock_code","get_financials"],"must_have_fields":{"get_financials":["资产负债率(%)"]},"category":"风险"}
+{"id":"risk-002","query":"510300持仓集中风险怎么样","expected_tools":["resolve_stock_code","get_etf_holdings"],"must_have_fields":{"get_etf_holdings":["前十大集中度(%)"]},"category":"风险"}
+{"id":"market-compare-pe","query":"平安银行动态静态滚动市盈率各多少","expected_tools":["resolve_stock_code","get_market_data"],"must_have_fields":{"get_market_data":["动态市盈率","静态市盈率","PE(TTM)"]},"category":"行情"}
+{"id":"industry-sample","query":"招商银行同业估值中位数及有效样本","expected_tools":["resolve_stock_code","get_industry"],"must_have_fields":{"get_industry":["行业PE中位数","行业PE样本数"]},"category":"行业"}

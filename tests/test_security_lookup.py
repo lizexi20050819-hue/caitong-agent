@@ -77,6 +77,7 @@ def test_progress_precedes_lookup_and_timeout_does_not_block(monkeypatch):
             slow.assert_not_called()
             event = await anext(gen)
             assert event["event"] == "tool_result" and "查询超时" in event["data"]["preview"]
+            assert event["data"]["name"] == "resolve_stock_code"
         finally:
             await gen.aclose()
     asyncio.run(run())

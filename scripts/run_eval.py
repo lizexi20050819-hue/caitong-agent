@@ -64,7 +64,7 @@ async def _score_one(sample: dict) -> dict:
     from backend.app.services.agent import analyze
 
     try:
-        result = await analyze(sample["query"])
+        result = await analyze(sample["query"], previous_question=sample.get("previous_question"))
         actual = result.get("tools_used") or []
     except Exception as exc:  # noqa: BLE001 - one bad sample must not abort the run
         return {
@@ -114,7 +114,7 @@ async def run_live(
         skipped = [s for s in samples if s.get("needs_context")]
         samples = [s for s in samples if not s.get("needs_context")]
         if skipped:
-            print(f"跳过 {len(skipped)} 条追问样本（无上下文，用 --include-context 强制跑）")
+            print(f"跳过 {len(skipped)} 条追问样本（用 --include-context 加载预置的上轮问题）")
 
     if limit:
         samples = samples[:limit]
@@ -177,7 +177,7 @@ def main() -> int:
     parser.add_argument(
         "--include-context",
         action="store_true",
-        help="连追问样本一起跑（缺少上下文，结果仅作参考）",
+        help="连追问样本一起跑（提供预置的上轮问题，仅对本轮调用模型）",
     )
     parser.add_argument(
         "--out",
