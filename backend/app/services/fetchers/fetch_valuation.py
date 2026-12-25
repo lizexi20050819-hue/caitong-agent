@@ -119,6 +119,8 @@ def _fill_em_pe_pb(out, code):
         series = [x for _, x in valid]
         out[metric + "_5y_min"] = round(min(series), 2)
         out[metric + "_5y_max"] = round(max(series), 2)
+        out[metric + "_5y_max_date"] = max(valid, key=lambda pair: pair[1])[0].isoformat()
+        out[metric + "_5y_min_date"] = min(valid, key=lambda pair: pair[1])[0].isoformat()
         out[metric + "_5y_median"] = round(median(series), 2)
         if current is not None and current > 0:
             rank = sum(x < current for x in series)

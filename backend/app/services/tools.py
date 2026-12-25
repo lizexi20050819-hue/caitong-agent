@@ -134,7 +134,7 @@ def get_etf_performance(code: str) -> dict[str, Any]:
 
 @tool
 def get_market_data(ticker: str) -> dict[str, Any]:
-    """获取 A 股实时行情。返回价格、涨跌幅、PE(TTM)、动态市盈率、静态市盈率、PB、K线数据点数。"""
+    """获取 A 股实时行情。返回价格、涨跌幅、总市值、PE(TTM)、动态市盈率、静态市盈率、PB、K线数据点数。"""
     from datetime import datetime
     from .feed_cache import CN
     from .trading import day_type, suspension
@@ -154,6 +154,7 @@ def get_market_data(ticker: str) -> dict[str, Any]:
         "最新价": snap.latest_price,
         "昨收": snap.previous_close,
         "涨跌幅%": snap.daily_change_pct,
+        "总市值(元)": snap.market_cap if snap.market_cap and snap.market_cap > 0 else None,
         "PE(TTM)": snap.pe_ttm,
         "PB": snap.pb,
         "PB口径": "行情源市净率，不参与 PB(MRQ) 历史分位计算",
@@ -227,12 +228,16 @@ def get_valuation(ticker: str) -> dict[str, Any]:
         "PE有效数": val.get("pe_count"), "PB有效数": val.get("pb_count"),
         "分位口径": "近五年正值样本中低于当日值的比例，市净率按 MRQ 计算" if val.get("pb_basis") else None,
         "PE_5年最低": val.get("pe_5y_min"),
+        "PE_5年最低日": val.get("pe_5y_min_date"),
         "PE_5年最高": val.get("pe_5y_max"),
+        "PE_5年最高日": val.get("pe_5y_max_date"),
         "PE_5年中位": val.get("pe_5y_median"),
         "PE_当前分位(%)": val.get("pe_historical_percentile"),
         "PB_5年最低": val.get("pb_5y_min"),
+        "PB_5年最低日": val.get("pb_5y_min_date"),
         "PB_5年中位": val.get("pb_5y_median"),
         "PB_5年最高": val.get("pb_5y_max"),
+        "PB_5年最高日": val.get("pb_5y_max_date"),
         "PB_当前分位(%)": val.get("pb_historical_percentile"),
     }
 

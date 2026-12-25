@@ -209,6 +209,50 @@ CLAIMS = {
 }
 
 
+_ANNUAL_SERIES = {
+    "营收": "营收历史(亿)", "营业收入": "营收历史(亿)",
+    "净利润": "净利润历史(亿)", "归母净利润": "净利润历史(亿)", "ROE": "ROE历史",
+}
+_TREND = re.compile(
+    r"(归母净利润|净利润|营收|营业收入|ROE)(?:自|从)?\s*(?:(\d{4})\s*年)?"
+    r"(?:\s*[-+\d.]+\s*(?:亿元?|%))?\s*连续\s*([一二三四五六两]|\d{1,2})\s*年"
+    r"(下滑|下跌|下降|降低|增长|上升|上涨)", re.I)
+
+
+def _annual_flags(text, snapshots):
+    """Only verify explicit streaks against consecutive, aligned annual reports."""
+    financials = next((s["fields"] for s in snapshots if s.get("tool") == "get_financials"), {})
+    years = financials.get("年份") or []
+    for year, subject in re.findall(
+            r"(\d{4})\s*年\s*(营收(?:、|与|和|及)(?:归母)?(?:净利润|净利|利润))(?:首次|同步|同时|均|双双)*转负", text):
+        if year not in years:
+            continue
+        idx = years.index(year)
+        series = [financials.get(k) or [] for k in ("营收历史(亿)", "净利润历史(亿)")]
+        if all(len(v) == len(years) and isinstance(v[idx], (float, int)) and v[idx] > 0 for v in series):
+            yield f"{year}年{subject}金额均为正，请区分金额与同比增速"
+    for label, start, count, direction in _TREND.findall(text.replace("**", "")):
+        n = int(count) if count.isdigit() else "一二三四五六".index(count.replace("两", "二")) + 1
+        values = financials.get(_ANNUAL_SERIES[label.upper()]) or []
+        if (not n or len(values) != len(years) or len(years) <= n
+                or not all(re.fullmatch(r"[0-9]{4}", str(y)) for y in years)):
+            yield f"{label}连续{count}年{direction}缺少完整年报依据"
+            continue
+        first = int(start) if start else int(years[-1]) - n
+        window = list(range(first, first + n + 1))
+        aligned = dict(zip(map(int, years), values))
+        series = [aligned.get(y) for y in window]
+        if len(aligned) != len(years) or not all(isinstance(v, (float, int)) and math.isfinite(v) for v in series):
+            yield f"{label}连续{count}年{direction}缺少完整年报依据"
+            continue
+        rising = direction in ("增长", "上升", "上涨")
+        for year, a, b in zip(window, series, series[1:]):
+            if (rising and b <= a) or (not rising and b >= a):
+                unit = "%" if label.upper() == "ROE" else "亿元"
+                yield f"{label}未连续{count}年{direction}，{year}年为{a}{unit}，{year + 1}年为{b}{unit}"
+                break
+
+
 def audit(text, snapshots):
     codes = {s["code"] for s in snapshots}
     if len(codes) > 1:
@@ -220,7 +264,7 @@ def audit(text, snapshots):
             elif re.search(r"\d", line):
                 flags.append("涉及多个标的，未自动核对数字")
         return list(dict.fromkeys(flags))[:8]
-    flags = []
+    flags = list(_annual_flags(text, snapshots))
     for key, aliases in CLAIMS.items():
         values = {s["fields"].get(key) for s in snapshots if s["fields"].get("价格口径") != "复权收盘价"}
         if key == "PB" and any(s["fields"].get("PB(MRQ)") is not None for s in snapshots) and any(v is not None for v in values):
@@ -231,6 +275,18 @@ def audit(text, snapshots):
             values = original_values
             raw = match.group(1)
             tolerance = 0.5 * 10 ** -len(raw.partition(".")[2])
+            prefix = match.string[match.string.rfind("\n", 0, match.start()) + 1:match.start()]
+            if key == "PB" and re.search(r"行情源?\s*$", prefix):
+                values = {s["fields"]["PB"] for s in snapshots if s.get("tool") == "get_market_data"
+                          and isinstance(s["fields"].get("PB"), (float, int))}
+            if key == "PE(TTM)" and len(values) > 1:
+                dates = set(re.findall(r"\d{4}-\d{2}-\d{2}", prefix))
+                if len(dates) == 1:
+                    values = {s["fields"][key] for s in snapshots if str(s.get("as_of"))[:10] in dates
+                              and isinstance(s["fields"].get(key), (float, int))}
+                elif any(math.isclose(float(raw), v, abs_tol=tolerance + 1e-8) for v in values):
+                    flags.append("PE(TTM) 有多个采集值，请核对行情与估值日期")
+                    continue
             if "主力净流入" in key:
                 unit = re.match(r"\s*(亿元?|万元?|元)", match.string[match.end():])
                 if not unit:

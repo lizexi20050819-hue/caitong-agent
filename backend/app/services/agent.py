@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backend.app.services import observability, evidence, feed_cache
+from backend.app.services import observability, evidence, feed_cache, report_scope
 from backend.app.services.llm import (
     async_stream_llm, complete as _call_llm, complete_async as _call_llm_async,
 )
@@ -138,31 +138,11 @@ def _latest_user_message(messages: list[dict[str, Any]]) -> str:
 def schemas_for(messages):
     """Limit clear single-purpose queries. Keep the full choice for open questions."""
     query = _latest_user_message(messages)
-    available = {row["function"]["name"] for row in TOOL_SCHEMAS}
-    if not re.search("投资人|巴菲特|段永平|格雷厄姆|彼得林奇|张坤|赵老哥|利弗莫尔|达里奥|多方观点", query):
-        available.discard("role_play_investor")
-    if len(query) <= 40 and not re.search("分析|风险|值得|评估|对比|比较|走势|怎么看|表现|投资|买|卖|综合", query):
-        rules = {
-            "get_market_data": r"最新价|现价|股价|行情|涨跌幅|动态市盈率|静态市盈率",
-            "get_financials": r"ROE|ROIC|营收|净利润|毛利率|净利率|股息率|负债率|速动比|流动比",
-            "get_valuation": r"分位|估值|五年|历史PE|历史PB|贵不贵|MRQ",
-            "get_capital_flow": r"资金流|主力|北向|大单|股东人数",
-            "get_industry": r"行业|同业",
-            "get_research": r"研报|券商|评级|EPS",
-            "get_lhb_data": r"龙虎榜",
-            "get_support_resistance": r"支撑位|阻力位|布林带|均线",
-            "get_etf_info": r"溢价|折价|净值|IOPV",
-            "get_etf_holdings": r"持仓|集中度",
-        }
-        selected = {key for key, regex in rules.items() if re.search(regex, query, re.I)}
-        if re.search("PE|PB|市盈率|市净率", query, re.I) and not selected.intersection({"get_industry", "get_valuation"}):
-            selected.add("get_market_data")
-        if selected and "role_play_investor" not in available:
-            if "get_market_data" in selected:
-                selected.add("get_etf_info")  # type can be unknown until resolution
-            if re.search("ETF|基金", query, re.I):
-                selected.update({"get_etf_info", "get_etf_performance", "get_etf_holdings"})
-            available = selected | {"resolve_stock_code"}
+    available = report_scope.menu(query)
+    if available is None:
+        available = {row["function"]["name"] for row in TOOL_SCHEMAS}
+        if not report_scope.PERSONA.search(query):
+            available.discard("role_play_investor")
     return [row for row in TOOL_SCHEMAS if row["function"]["name"] in available]
 
 
@@ -369,6 +349,10 @@ async def _build_compaction_summary_async(old_messages: list[dict[str, Any]]) ->
 
 async def _create_plan(messages: list[dict[str, Any]]) -> tuple[list[str], str]:
     """One-shot planning call; returns UI thinking steps and plan text for the first tool round."""
+    query = _latest_user_message(messages)
+    if report_scope.menu(query) is not None:
+        plan = "确认标的，并行查询问题所需的数据，再核对日期和口径。"
+        return ["📋 计划\n" + plan], ""
     plan_messages = messages + [{"role": "user", "content": _PLAN_INSTRUCTION}]
     response = await _call_llm_async(plan_messages, tools=None)
     plan = (response["choices"][0]["message"].get("content") or "").strip()
@@ -396,7 +380,7 @@ async def _verify_conclusion(messages: list[dict], draft: str) -> str:
 
 # ── Output format enforcement ──────────────────────────────────────────────
 
-_SCORE_BLOCK_RE = re.compile(r"###\s*综合评分.*?\*{0,2}\d{1,3}\s*/\s*100")  # 综合评分 with score
+_SCORE_BLOCK_RE = re.compile(r"###\s*综合评分[^\n]*(?:\n[ \t]*){0,2}[^\n]*?\d{1,3}\s*/\s*100")  # 综合评分 with score
 
 _FORMAT_CORRECTION = """你的上一条回复缺少「综合评分」模块。请在回复**最前面**补充：
 
@@ -748,6 +732,137 @@ async def _execute_tools_async(
     return thinking, tools_used
 
 
+_WRITE_ONCE = (
+    "请直接写给用户。先在内部逐项核对本轮数据、单位、日期和标的，"
+    "只输出一次最终答复。无依据的判断删去，缺失项明确说明。"
+    "优先回答所问，单项和追问只写结论、两条依据和风险，约150字。综合或比较约400字。"
+    "只有原问题明确要求评分、全面分析或综合分析才写一项综合评分。追问不要重写报告。"
+    "核对年度序列后才能概括趋势，不得杜撰极值日期、除息日、资金身份或机构一致意见。"
+    "区分增速转负与金额转负。多期PE(TTM)逐行注明数据日期，PB(MRQ)必须写完整。"
+)
+
+
+def _codes_in(query: str) -> set[str]:
+    return set(re.findall(r"(?<!\d)\d{6}(?!\d)", query))
+
+
+def _tool_request(tool: str, **args: str) -> dict:
+    return {"id": "call_" + uuid.uuid4().hex, "type": "function",
+            "function": {"name": tool, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def _tool_batch(calls: list[dict]) -> dict:
+    return {"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": calls}}]}
+
+
+def _after_lookup(query: str, memo: dict[str, str]) -> dict | str | None:
+    """Batch predictable reads only for unambiguous, resolved securities."""
+    if not memo or report_scope.menu(query) is None:
+        return None
+    people = report_scope.PERSONA.findall(query)
+    if people and (not current_run.get() or len(people) != 1 or people[0] in ("投资人", "多方观点")):
+        return None
+    targets = {}
+    for key, raw in memo.items():
+        if not key.startswith("resolve_stock_code|"):
+            return None
+        result = json.loads(raw)
+        match = result.get("matched") if isinstance(result, dict) else None
+        if not match:
+            if isinstance(result, dict) and result.get("candidates") and len(memo) == 1:
+                choices = [e for e in result["candidates"] if isinstance(e, dict) and e.get("name")
+                           and re.fullmatch("[0-9]{6}", str(e.get("code")))]
+                if len(choices) < 2 or _codes_in(query):
+                    return None
+                examples = "、".join(f"{e['name']}（{e['code']}）" for e in choices[:3])
+                return f"匹配到多个标的，请提供六位证券代码或完整名称。例如 {examples}。"
+            return None
+        if match.get("security_type") not in ("stock", "fund"):
+            return None
+        targets[match["code"]] = match["security_type"]
+    if not targets or len(targets) > 3 or not _codes_in(query).issubset(targets):
+        return None
+    if report_scope.COMPARE.search(query) and len(targets) < 2:
+        return None
+    calls = []
+    for code, kind in targets.items():
+        fund = kind == "fund"
+        names = report_scope.dimensions(query, fund=fund)
+        if not names:
+            return None
+        for name in sorted(names):
+            args = {"code" if fund else "ticker": code}
+            calls.append(_tool_request(name, **args))
+    if people:
+        if list(targets.values()) != ["stock"]:
+            return None
+        calls.append(_tool_request(report_scope.REVIEW, investor_name=people[0]))
+    if len(calls) > 12:
+        return None
+    return _tool_batch(calls)
+
+
+def _ready_to_write(query: str, memo: dict[str, str]) -> bool:
+    """Finish once all requested reads ran, including explicit failure results."""
+    by_code = {}
+    review = False
+    for key in memo:
+        name, _, args = key.partition("|")
+        if name == "role_play_investor":
+            review = True
+        if name not in evidence.LABELS:
+            continue
+        code = json.loads(args)
+        if not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code):
+            return False
+        by_code.setdefault(code, set()).add(name)
+    if not by_code or (report_scope.PERSONA.search(query) and not review) or report_scope.menu(query) is None:
+        return False
+    expected = _codes_in(query)
+    for key, raw in memo.items():
+        if key.startswith("resolve_stock_code|"):
+            result = json.loads(raw)
+            match = result.get("matched") if isinstance(result, dict) else None
+            if match:
+                expected.add(match.get("code"))
+    if not expected.issubset(by_code) or (report_scope.COMPARE.search(query) and len(by_code) < 2):
+        return False
+    for names in by_code.values():
+        needed = report_scope.dimensions(query, fund=bool(names & report_scope.ETF))
+        if not needed or not needed <= names:
+            return False
+    return True
+
+
+async def _next_round(messages, llm_messages, memo):
+    query = _latest_user_message(messages)
+    if not memo and len(_codes_in(query)) == 1 and report_scope.menu(query) and not report_scope.COMPARE.search(query):
+        code = next(iter(_codes_in(query)))
+        # Only skip model selection for an explicitly supplied single code. Resolve its type first.
+        if re.fullmatch(r"(?:请|帮我|看看|分析|全面|综合|一下|查询|查一下|评估|对)?\s*\d{6}"
+                        r"(?:\s*(?:的|近期|最近|现在|今日|分析|估值|市盈率|价格|股价|走势|是多少|多少|如何|行情|"
+                        r"最新价|财务|股息率|主力|资金|净流入|净值|折溢价|溢价|率|PE|PB|ROE|怎么样|[？?]))*",
+                        query.strip(), re.I):
+            return _tool_batch([_tool_request(report_scope.RESOLVE, name=code)])
+    if _ready_to_write(query, memo):
+        return _WRITE_ONCE
+    batch = _after_lookup(query, memo)
+    if batch is not None:
+        return batch
+    return await _call_llm_async(llm_messages, schemas_for(messages))
+
+
+async def _finish_direct(messages, instruction):
+    if instruction != _WRITE_ONCE:
+        return instruction
+    response = await _call_llm_async(messages + [{"role": "user", "content": instruction}])
+    choice = response["choices"][0]
+    text = (choice["message"].get("content") or "").strip()
+    if not text or choice.get("finish_reason") not in (None, "stop"):
+        raise RuntimeError("Incomplete report")
+    return text
+
+
 async def _finish_with_refusal(
     conv_id: str,
     messages: list[dict[str, Any]],
@@ -799,7 +914,10 @@ async def analyze(user_message: str, *, previous_question: str | None = None) ->
             if _session_has_stock_context(messages):
                 hint += "\n\n⚠️ 仅复用已确认的证券代码，所有金融数据须在本次分析重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
-        response = await _call_llm_async(llm_messages, schemas_for(messages))
+        response = await _next_round(messages, llm_messages, turn_memo)
+        if isinstance(response, str):
+            answer = await _finish_direct(messages, response)
+            return {"thinking": thinking, "conclusion": answer, "tools_used": tools_used}
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
@@ -857,7 +975,13 @@ async def _run_chat_loop(
             if _session_has_stock_context(messages):
                 hint += "\n\n⚠️ 仅复用已确认的证券代码，所有金融数据须在本次分析重新查询。"
             llm_messages = messages + [{"role": "user", "content": hint}]
-        response = await _call_llm_async(llm_messages, schemas_for(messages))
+        response = await _next_round(messages, llm_messages, turn_memo)
+        if isinstance(response, str):
+            answer = await _finish_direct(messages, response)
+            messages.append({"role": "assistant", "content": answer})
+            await async_save_session(conv_id, history + messages[original_length:], visitor_id)
+            return {"conversation_id": conv_id, "response": answer, "thinking": thinking,
+                    "tools_used": tools_used, "status": "ready"}
         new_thinking, new_tools = await _execute_tools_async(response, messages, turn_memo)
         thinking.extend(new_thinking)
         tools_used.extend(new_tools)
@@ -999,7 +1123,7 @@ async def _run_chat_loop_stream(
 ):
     """Async generator: run the agent loop, yielding SSE event dicts.
 
-    Reuse the draft for streaming verification:
+    Stream directly after complete data batches. Review drafts for open-ended requests:
     * yields ``plan`` / ``reasoning`` / ``tool_result`` / ``delta`` / ``done`` events
     * streams the **final** LLM conclusion token-by-token
     * done contains the authoritative formatted answer
@@ -1028,7 +1152,7 @@ async def _run_chat_loop_stream(
         for step in plan_steps:
             yield _sse_event("plan", {"step": step})
 
-    # ── Tool execution loop (non-streaming LLM for reliable tool_call JSON) ──
+    direct = None
     turn_memo: dict[str, str] = {}
     for round_i in range(max_rounds):
         llm_messages = messages
@@ -1039,7 +1163,10 @@ async def _run_chat_loop_stream(
             llm_messages = messages + [{"role": "user", "content": hint}]
 
         yield _sse_event("progress", {"message": "模型正在分析工具结果" if round_i else "模型正在选择数据来源"})
-        response = await _call_llm_async(llm_messages, schemas_for(messages))
+        response = await _next_round(messages, llm_messages, turn_memo)
+        if isinstance(response, str):
+            direct = response
+            break
         calls = response["choices"][0]["message"].get("tool_calls") or []
         if calls:
             labels = {**evidence.LABELS, "resolve_stock_code": "证券代码", "role_play_investor": "投资人评审"}
@@ -1075,34 +1202,41 @@ async def _run_chat_loop_stream(
         final = await _call_llm_async(messages + [{"role": "user", "content": force_final_prompt}])
         draft = (final["choices"][0]["message"].get("content") or "").strip()
 
-    if not draft:
-        raise RuntimeError("Empty draft")
-    verification = messages + [
-        {"role": "assistant", "content": draft},
-        {"role": "user", "content": _VERIFY_INSTRUCTION},
-    ]
-    yield _sse_event("progress", {"message": "正在核对草稿并生成报告"})
-    parts = []
-    stopped = False
-    async for chunk in async_stream_llm(verification, tools=None):
-        choices = chunk.get("choices")
-        if not choices and chunk.get("usage"):
-            continue
-        if not choices:
-            raise RuntimeError("Invalid completion event")
-        choice = choices[0]
-        reason = choice.get("finish_reason")
-        if reason not in (None, "stop"):
-            raise RuntimeError("Truncated completion")
-        stopped |= reason == "stop"
-        token = (choice.get("delta") or {}).get("content")
-        if token:
-            parts.append(token)
-            yield _sse_event("delta", {"text": token})
-    text = "".join(parts).strip()
-    if not text or not stopped:
-        raise RuntimeError("Incomplete completion")
-    answer = await _enforce_output_format(messages, text)
+    if direct and direct != _WRITE_ONCE:
+        yield _sse_event("delta", {"text": direct})
+        answer = direct
+    else:
+        if direct:
+            verification = messages + [{"role": "user", "content": direct}]
+        else:
+            if not draft:
+                raise RuntimeError("Empty draft")
+            verification = messages + [
+                {"role": "assistant", "content": draft},
+                {"role": "user", "content": _VERIFY_INSTRUCTION},
+            ]
+        yield _sse_event("progress", {"message": "正在核对数据并生成报告"})
+        parts = []
+        stopped = False
+        async for chunk in async_stream_llm(verification, tools=None):
+            choices = chunk.get("choices")
+            if not choices and chunk.get("usage"):
+                continue
+            if not choices:
+                raise RuntimeError("Invalid completion event")
+            choice = choices[0]
+            reason = choice.get("finish_reason")
+            if reason not in (None, "stop"):
+                raise RuntimeError("Truncated completion")
+            stopped |= reason == "stop"
+            token = (choice.get("delta") or {}).get("content")
+            if token:
+                parts.append(token)
+                yield _sse_event("delta", {"text": token})
+        text = "".join(parts).strip()
+        if not text or not stopped:
+            raise RuntimeError("Incomplete completion")
+        answer = text if direct else await _enforce_output_format(messages, text)
     messages.append({"role": "assistant", "content": answer})
     await async_save_session(conv_id, history + messages[original_length:], visitor_id)
     yield _sse_event("done", {
