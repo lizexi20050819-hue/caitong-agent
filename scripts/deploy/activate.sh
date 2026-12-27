@@ -15,7 +15,7 @@ test -f "$rel/frontend-vue/dist/index.html"
 test -f "$rel/data/prompts/system.md"
 test ! -L data
 test ! -L data/prompts
-diff -qr backend/migrations "$rel/backend/migrations" || { echo "Schema changes require a maintenance release"; exit 1; }
+diff --strip-trailing-cr -qr backend/migrations "$rel/backend/migrations" || { echo "Schema changes require a maintenance release"; exit 1; }
 cp -p compose.prod.yaml "$rel/compose.previous.yaml"
 sed -E 's#(image: caitong-(app|web):)[a-f0-9]+$#\1'"$rev"'#' compose.prod.yaml > "$rel/compose.next.yaml"
 test "$(grep -c "image: caitong-app:$rev$" "$rel/compose.next.yaml")" = 2
