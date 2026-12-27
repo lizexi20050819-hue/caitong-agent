@@ -47,7 +47,7 @@ defineExpose({ choose })
 <template>
   <form class="composer" :class="{ expanded }" @submit.prevent="$emit('send')">
     <textarea ref="editor" v-model="input" aria-label="投研问题" maxlength="4000" rows="1"
-      :placeholder="home ? '输入股票、ETF 或研究问题…' : '继续追问，或输入新的投研问题…'"
+      :placeholder="home ? '输入股票或 ETF 名称、代码，或直接提问…' : '继续追问，或换个问题…'"
       @keydown.enter="keydown" @keydown.esc="expanded = false" />
     <button class="icon expand" type="button" :aria-label="expanded ? '收起输入框' : '展开输入框'"
       :title="expanded ? '收起输入框' : '展开输入框'" @click="expanded = !expanded; editor.focus()">

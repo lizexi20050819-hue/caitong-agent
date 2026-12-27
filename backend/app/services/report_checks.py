@@ -107,5 +107,5 @@ def reconcile(text, snapshots):
     total = f"{scores[0]}/100"
     text, count = _TOTAL.subn(lambda m: m["label"] + total, text)
     if not count:
-        text = f"### 综合评分\n**{total}**\n\n" + text
+        text = text.rstrip() + f"\n\n### 综合评分\n**{total}**"
     return text, []

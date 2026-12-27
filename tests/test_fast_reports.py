@@ -97,6 +97,15 @@ def test_recognize_two_line_score():
     assert agent._needs_scoring_block("### 综合评分\n未评分\n" + "正文" * 300)
 
 
+@pytest.mark.parametrize("instruction", [
+    agent.SYSTEM_PROMPT, agent._WRITE_ONCE, agent._VERIFY_INSTRUCTION, agent._FORMAT_CORRECTION,
+])
+def test_report_order_for_new_readers(instruction):
+    assert instruction.index("## 简明结论") < instruction.index("## 详细分析")
+    assert "风险" in instruction
+    assert "先写综合评分" not in instruction
+
+
 def test_short_stream_runs_once_after_data(monkeypatch):
     async def run():
         question = "000001最新价"

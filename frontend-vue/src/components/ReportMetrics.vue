@@ -1,12 +1,10 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { Database } from '@lucide/vue'
-import { metricGroups } from '../utils/metrics.js'
-const props = defineProps({ evidence: Object })
+const props = defineProps({ groups: { type: Array, required: true } })
 defineEmits(['source'])
-const groups = computed(() => metricGroups(props.evidence))
 const selected = ref(0)
-const group = computed(() => groups.value[selected.value] || groups.value[0])
+const group = computed(() => props.groups[selected.value] || props.groups[0])
 </script>
 
 <template>

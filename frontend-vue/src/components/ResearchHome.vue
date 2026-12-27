@@ -1,37 +1,37 @@
 <script setup>
 import { ref } from 'vue'
-import { ArrowUpRight, ChartCandlestick, ChartPie, ArrowRightLeft, FileChartColumn, RefreshCw } from '@lucide/vue'
+import { ArrowUpRight, ChartCandlestick, ChartPie, ShieldAlert, FileChartColumn, RefreshCw } from '@lucide/vue'
 
 defineEmits(['choose'])
 const batch = ref(0)
 const topics = [
-  { label: '个股分析', icon: ChartCandlestick, questions: [
-    '贵州茅台当前估值处于近五年什么水平？',
-    '从现金流和盈利能力看，宁德时代有哪些风险？',
-    '结合行业和财报，分析比亚迪的竞争优势',
+  { label: '看懂个股', icon: ChartCandlestick, questions: [
+    '跟过去五年比，贵州茅台现在贵不贵？',
+    '帮我看看比亚迪，跟同行比有什么优势？',
+    '招商银行这几年的分红稳定吗？',
   ] },
-  { label: 'ETF 研究', icon: ChartPie, questions: [
-    '沪深300 ETF 的前十大持仓有哪些？',
-    '科创 50 ETF（588000）近一年表现和波动率如何？',
-    '分析 510500 的行业分布与持仓集中度',
+  { label: 'ETF 入门', icon: ChartPie, questions: [
+    '买入沪深300 ETF（510300），主要持有哪些公司的股票？',
+    '科创50 ETF（588000）过去一年涨了还是跌了？波动大吗？',
+    '中证500 ETF（510500）主要投了哪些行业？',
   ] },
-  { label: '资金流向', icon: ArrowRightLeft, questions: [
-    '宁德时代近五日主力资金流向如何？',
-    '对比 600519 近 5 日和近 20 日的主力净流入',
-    '查看招商银行近期大单与超大单的资金流向',
+  { label: '了解风险', icon: ShieldAlert, questions: [
+    '宁德时代目前最大的风险是什么？',
+    '从最新财报看，格力电器还债压力大吗？',
+    '招商银行最近 5 个交易日的大单资金流向能说明什么？',
   ] },
   { label: '财报解读', icon: FileChartColumn, questions: [
-    '从最新年报看，比亚迪的盈利能力有何变化？',
-    '分析美的集团近五年的营收和净利润趋势',
-    '从历年 ROE 和负债率解读格力电器的财务状况',
+    '从近五年的年报看，美的集团赚的钱越来越多吗？',
+    '比亚迪最新年报里，收入和利润都增长了吗？',
+    '贵州茅台去年的利润变了多少？用年报帮我解释一下。',
   ] },
 ]
 </script>
 
 <template>
   <div class="intro">
-    <h1>今天想研究什么？</h1>
-    <p>A 股与 ETF 智能投研，覆盖行情、估值与财报</p>
+    <h1>今天想了解哪只股票？</h1>
+    <p>用大白话看懂股票和 ETF，先看结论，再看依据</p>
     <svg class="contours" viewBox="0 0 460 142" aria-hidden="true">
       <defs>
         <linearGradient id="ink">

@@ -32,6 +32,14 @@ def test_score_is_the_same_in_result_history_and_summary():
     assert not payload["evidence"]["flags"]
 
 
+def test_missing_score_is_repaired_inside_details():
+    lead = "## 简明结论\n\n收入增长放慢。\n\n## 详细分析\n\n"
+    table = SCORES[SCORES.index("|维度"):]
+    text, flags = reconcile(lead + table, [])
+    assert not flags and text.startswith(lead)
+    assert text.count("70/100") == 1 and "| 100 | 70 |" in text
+
+
 @pytest.mark.parametrize("invalid", ["回报|9|7", "回报|10|11", "回报|10|待定", "盈利|10|7"])
 def test_invalid_scores_are_withheld(invalid):
     text, flags = reconcile(SCORES.replace("回报|10|7", invalid), [])
