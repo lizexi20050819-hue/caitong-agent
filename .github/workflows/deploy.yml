@@ -32,7 +32,7 @@ jobs:
       - name: Verify stream recovery and build Vue
         run: |
           npm ci --prefix frontend-vue
-          node --test frontend-vue/src/utils/runStream.test.js
+          node --test frontend-vue/src/utils/*.test.js
           npm --prefix frontend-vue run build
 
       - name: Set up Python
@@ -79,8 +79,7 @@ jobs:
             set -eu
             cd /home/${{ secrets.SERVER_USER }}/caitong-agent
             git pull --ff-only origin main
-            docker compose up -d --build
-            docker image prune -f
+            docker compose up -d --build --wait --wait-timeout 180
         env:
           LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}

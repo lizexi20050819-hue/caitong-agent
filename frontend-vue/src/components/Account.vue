@@ -1,4 +1,5 @@
 <script setup>
+import { UserRound, LogOut, X } from '@lucide/vue'
 import { onMounted, ref } from 'vue'
 
 const props = defineProps({ request: Function, disabled: Boolean })
@@ -38,38 +39,27 @@ async function submit(action) {
 }
 </script>
 
+
 <template>
   <div class="account">
-    <span>{{ account || '访客' }}</span>
-    <button v-if="account" :disabled="disabled || busy" @click="submit('logout')">退出登录</button>
-    <button v-else :disabled="disabled" @click="error = ''; dialog.showModal()">登录 / 注册</button>
-    <small v-if="error && !dialog?.open" role="alert">{{ error }}</small>
-    <dialog ref="dialog" aria-labelledby="account-title" @close="password = ''; error = ''">
+    <span class="avatar"><UserRound :size="18"/></span>
+    <strong class="truncate" :title="account || '访客'">{{ account || '访客' }}</strong>
+    <button v-if="account" class="icon" :disabled="disabled || busy" aria-label="退出登录" title="退出登录" @click="submit('logout')"><LogOut :size="17"/></button>
+    <button v-else class="login" :disabled="disabled" @click="register = false; error = ''; dialog.showModal()">登录 / 注册</button>
+    <small class="danger" v-if="error && !dialog?.open" role="alert">{{ error }}</small>
+    <dialog class="modal" ref="dialog" aria-labelledby="account-title" @close="password = ''; error = ''">
       <form @submit.prevent="submit(register ? 'register' : 'login')">
-        <h2 id="account-title">{{ register ? '注册账号' : '登录财通Agent' }}</h2>
-        <span>登录或注册后，此浏览器的访客对话将归入该账号。</span>
-        <label>用户名<input v-model="name" autocomplete="username" required pattern="[A-Za-z0-9_]{3,32}" placeholder="3–32 位字母、数字或下划线" /></label>
-        <label>密码<input v-model="password" type="password" required minlength="10" maxlength="128" :autocomplete="register ? 'new-password' : 'current-password'" placeholder="至少 10 位" /></label>
-        <small v-if="error" role="alert">{{ error }}</small>
-        <button class="primary-button" :disabled="busy">{{ register ? '注册并登录' : '登录' }}</button>
-        <div>
-          <button type="button" :disabled="busy" @click="register = !register; error = ''">{{ register ? '已有账号，去登录' : '创建账号' }}</button>
-          <button type="button" :disabled="busy" @click="dialog.close()">取消</button>
+        <div class="section-title">
+          <h2 id="account-title">{{ register ? '注册账号' : '登录财通 Agent' }}</h2>
+          <button type="button" class="icon" :disabled="busy" aria-label="关闭" @click="dialog.close()"><X/></button>
         </div>
+        <p>登录或注册后，此浏览器的访客对话将归入该账号。</p>
+        <label>用户名<input autofocus v-model="name" autocomplete="username" required pattern="[A-Za-z0-9_]{3,32}" placeholder="3–32 位字母、数字或下划线" /></label>
+        <label>密码<input v-model="password" type="password" required minlength="10" maxlength="128" :autocomplete="register ? 'new-password' : 'current-password'" placeholder="至少 10 位" /></label>
+        <small class="danger" v-if="error" role="alert">{{ error }}</small>
+        <button class="primary" :disabled="busy || disabled">{{ busy ? '请稍候…' : register ? '注册并登录' : '登录' }}</button>
+        <button class="login" type="button" :disabled="busy" @click="register = !register; password = ''; error = ''">{{ register ? '已有账号，去登录' : '创建账号' }}</button>
       </form>
     </dialog>
   </div>
 </template>
-
-<style scoped>
-.account, form div { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; overflow-wrap:anywhere }
-button:not(.primary-button) { border:none; background:transparent; color:inherit; text-decoration:underline; padding:4px }
-dialog { border:0; border-radius:18px; padding:26px; width:min(390px,92vw); color:#172033 }
-dialog::backdrop { background:#10203399 }
-form, label { display:grid; gap:14px }
-label { gap:6px }
-h2 { margin:0 }
-form span { color:#53667a; font-size:14px; line-height:1.6 }
-input { font:inherit; padding:12px; border:1px solid #bbc9d8; border-radius:9px; width:100%; min-width:0 }
-form small { color:#b42318 }
-</style>

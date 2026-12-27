@@ -1,0 +1,118 @@
+.messages { overflow-anchor: none }
+.transcript, .dock { max-width: var(--measure); margin-inline: auto }
+.transcript { padding: 28px 0 }
+.user { display: flex; justify-content: flex-end; scroll-margin: 24px }
+.user p { max-width: 90%; padding: 12px 17px; color: #193931; background: #edf5f3; font-size: var(--reading); line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 12px 12px 3px 12px }
+.assistant { margin-top: 24px }
+.assistant + .user { margin-top: 38px; padding-top: 26px; border-top: 1px solid var(--line) }
+.author, .steps summary, .steps li, .evidence > summary, .snapshot > summary, .evidence .warning, .metric-meta, .metric-tabs, .outline { display: flex; align-items: center; gap: 8px }
+.author { font-weight: 600; margin-bottom: 16px; flex-wrap: wrap }
+.steps { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 6px; min-width: 0 }
+.steps[open] { flex-basis: 100%; margin: 8px 0 0; padding: 12px 16px; background: var(--soft); border-radius: var(--radius) }
+.steps summary { flex-wrap: wrap; line-height: 1.8 }
+.steps summary > svg:first-child { color: var(--brand) }
+.steps summary span[role] { color: var(--body) }
+.steps summary:not(:has(svg:last-child)) { cursor: default; pointer-events: none }
+.steps ul { padding: 5px 0 0 24px; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px,100%), 1fr)); gap: 5px 30px }
+.steps li { padding: 5px 0 }
+.steps li span { margin-left: auto }
+.steps li:not(.warning) svg { color: var(--brand) }
+.wait-hint { color: var(--muted) }
+details[open] > summary > svg:last-child { transform: rotate(180deg) }
+summary::-webkit-details-marker { display: none }
+.dock { position: relative; width: calc(100% - 2 * var(--pad)); padding-top: 6px }
+.dock .composer { padding: 11px 12px 10px 16px }
+.dock .composer textarea { min-height: 30px }
+.dock .tools { margin-top: 5px }
+.dock .composer .expand { top: 7px }
+.bottom { border: 1px solid var(--line); color: var(--brand) }
+.report { color: var(--body); overflow-wrap: anywhere; font-size: var(--reading) }
+.markdown-body { line-height: 1.85 }
+.markdown-body p, .markdown-body ul, .markdown-body ol, .markdown-body pre, .markdown-body blockquote, .markdown-body table { margin: .75em 0 }
+.markdown-body :is(ul, ol) { padding-left: 1.55em }
+.markdown-body li::marker { color: var(--brand) }
+.markdown-body li + li { margin-top: .28em }
+.markdown-body li > p { margin: .25em 0 }
+.markdown-body :is(h1,h2,h3,h4,h5,h6), .markdown-body .report-title { font-size: 1.1em; line-height: 1.5; font-weight: 650; color: var(--ink); margin: 1.35em 0 .48em }
+.markdown-body h2 { font-size: 1.23em }
+.markdown-body h1, .markdown-body .report-title { font-size: 1.4em; letter-spacing: -.015em }
+.markdown-body > :first-child { margin-top: 0 }
+.markdown-body strong { color: var(--ink); font-weight: 600 }
+.markdown-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.35em 0 }
+.markdown-body a { color: var(--brand); text-underline-offset: 3px }
+.markdown-body blockquote, .markdown-body .conclusion { padding: .7em 1em; border-left: 3px solid #3a9688; background: #f1f8f6; margin-inline: 0; color: #23463f }
+.markdown-body blockquote p { margin: 0 }
+.markdown-body p.conclusion { text-wrap: pretty }
+.markdown-body :is(h1,h2,h3,h4).conclusion { padding: 0; background: none; border: none; color: var(--brand) }
+.markdown-body :is(h1,h2,h3,h4).conclusion + p { margin-top: .3em }
+.markdown-body .conclusion + p > strong:only-child { color: var(--deep) }
+.markdown-body .conclusion strong { color: var(--brand) }
+.markdown-body .caution, .caution { background: var(--amber); border-left: 3px solid #dfaa52; color: var(--warn); padding: .7em 1em; margin: 1em 0 }
+.markdown-body .caution strong { color: var(--warn) }
+.markdown-body code, .markdown-body pre, .evidence pre { font: .91em/1.65 Consolas, monospace; background: var(--soft); border-radius: 5px; padding: .1em .3em }
+.markdown-body pre, .evidence pre { padding: 14px; overflow: auto; max-height: 360px }
+.markdown-body table { display: block; overflow-x: auto; border-collapse: collapse; font-size: .93em; white-space: nowrap }
+.markdown-body th, .markdown-body td { text-align: left; padding: .55em .9em; border-bottom: 1px solid var(--line); max-width: 30em; text-wrap: wrap; min-width: 7.5em; vertical-align: top }
+.markdown-body :is(th, td):first-child { min-width: 5em; text-align: left; position: sticky; left: 0; box-shadow: 1px 0 var(--line) }
+.markdown-body td:first-child { background: white }
+.markdown-body td.numeric { text-align: right; white-space: nowrap }
+.markdown-body th:not(:first-child) { text-align: right }
+.markdown-body th { background: var(--soft); color: var(--ink) }
+.markdown-body.streaming > :last-child::after { content: ''; display: inline-block; width: 3px; height: 1em; background: var(--brand); vertical-align: -.12em; margin-left: 4px }
+.outline, .metric-tabs { overflow-x: auto; gap: 12px; margin: 12px 0; font-size: 13px; color: var(--muted) }
+.outline { position: sticky; top: 0; z-index: 1; background: white; border-bottom: 1px solid var(--line) }
+.outline button, .metric-tabs button { flex: none; padding: 9px 3px; border-radius: 0; border-bottom: 2px solid transparent }
+.outline button:hover, .metric-tabs button[aria-pressed="true"] { color: var(--brand); border-bottom-color: var(--brand) }
+.section-anchor, .snapshot { scroll-margin-top: 58px }
+.metrics { border: 1px solid var(--line); padding: 15px 19px 17px; margin: 16px 0; border-radius: 10px }
+.metric-meta { flex-wrap: wrap; font-size: .86em; color: var(--muted) }
+.metric-meta b { color: var(--ink) }
+.metric-meta button { margin-left: auto; color: var(--brand) }
+.metric-meta button:hover { text-decoration: underline }
+.metric-tabs { margin: -7px 0 14px; border-bottom: 1px solid var(--line) }
+.metrics dl, .evidence dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(148px, 100%), 1fr)); gap: 13px; margin: 13px 0 0 }
+.metrics dt, .evidence dt, .basis { font-size: .84em; color: var(--muted); margin-bottom: 3px }
+.metrics dd { font-size: 1.35em; font-weight: 600; color: var(--ink); line-height: 1.3 }
+dd.up, .markdown-body td.up { color: var(--up) }
+dd.down, .markdown-body td.down { color: var(--down) }
+.bar-row { margin-top: 10px; display: grid; gap: 14px; grid-template-columns: 7em 1fr 6em; font-size: .86em; align-items: center }
+.bar-row b { text-align: right; font-weight: 550 }
+.track { height: 7px; border-radius: 2px; background: #ebf1f0 }
+.track div { height: 100%; border-radius: inherit; background: #2c9384 }
+.evidence { font-size: .93em; margin-top: 18px; border-top: 1px solid var(--line) }
+.evidence > summary, .snapshot > summary { padding: 13px 0; color: var(--brand); font-weight: 500; flex-wrap: wrap }
+.evidence summary > svg:last-child { margin-left: auto }
+.evidence .warning { font-weight: 400; font-size: .93em; gap: 5px }
+.evidence p { color: var(--muted); font-size: .92em; margin: 6px 0; line-height: 1.65 }
+.snapshot { border-top: 1px solid var(--line); margin-top: 10px }
+.snapshot > summary { color: var(--body) }
+.snapshot ul { padding-left: 28px; font-size: .92em; line-height: 1.8 }
+.evidence dl { margin: 14px 0; background: var(--soft); padding: 14px; border-radius: var(--radius) }
+.evidence dl > div:has(details) { grid-column: 1/-1; min-width: 0 }
+.evidence pre { white-space: pre-wrap; background: white }
+
+@media (max-width: 600px) {
+  .transcript { padding: 18px 0 }
+  .user p { max-width: 96%; padding: 10px 13px }
+  .steps { margin: 0; font-size: 12px }
+  .steps[open] { padding: 10px 12px }
+  .markdown-body .report-title { font-size: 1.2em }
+  .metrics { padding: 12px }
+  .metrics dl, .evidence dl { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .metric-meta { gap: 4px 8px }
+  .metrics dl:has(> div:nth-child(3):last-child) { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px }
+  .metrics dd { font-size: 1.12em }
+  .dock .tools { gap: 6px }
+  .dock .counter { font-size: 11px }
+  .dock .tools:has(.counter) .bottom { display: none }
+  .bar-row { grid-template-columns: 7em 1fr 6em }
+  .bar-row { gap: 6px }
+  .evidence .warning { font-size: 12px }
+}
+@media (max-height: 550px) {
+  .dock .template-btn, .workspace footer { display: none }
+  .dock .composer { padding: 8px 46px 8px 12px }
+  .dock .tools { position: absolute; right: 7px; bottom: 5px }
+  .dock .expand { right: 48px }
+  .dock .tools span, .dock .tools .bottom { display: none }
+}

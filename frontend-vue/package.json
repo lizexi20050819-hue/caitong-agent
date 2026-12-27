@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@lucide/vue": "^1.96.0",
     "dompurify": "^3.4.8",
     "marked": "^18.0.4",
     "vue": "^3.5.34"

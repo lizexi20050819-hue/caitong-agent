@@ -1,84 +1,29 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
-
-const props = defineProps({
-  steps: {
-    type: Array,
-    default: () => [],
-  },
-  toolsUsed: {
-    type: Array,
-    default: () => [],
-  },
-})
-
-const detailsRef = ref(null)
-
-// Auto-expand and scroll when new steps arrive (streaming mode)
-watch(
-  () => props.steps.length,
-  () => {
-    if (detailsRef.value) {
-      detailsRef.value.open = true
-    }
-  },
-)
-
-function parseStep(step) {
-  if (typeof step !== 'string') {
-    return { kind: 'other', title: '步骤', body: String(step) }
-  }
-
-  if (step.startsWith('📋 计划\n')) {
-    return { kind: 'plan', title: '分析计划', body: step.slice('📋 计划\n'.length) }
-  }
-  if (step.startsWith('💭 推理\n')) {
-    return { kind: 'reason', title: '推理', body: step.slice('💭 推理\n'.length) }
-  }
-  if (step.startsWith('🔧 ')) {
-    const newline = step.indexOf('\n')
-    const title = newline >= 0 ? step.slice(2, newline) : step.slice(2)
-    const body = newline >= 0 ? step.slice(newline + 1) : ''
-    return { kind: 'tool', title: `工具 · ${title}`, body }
-  }
-  if (step.startsWith('调用 ')) {
-    const colon = step.indexOf(': ')
-    if (colon >= 0) {
-      return {
-        kind: 'tool',
-        title: `工具 · ${step.slice(3, colon)}`,
-        body: step.slice(colon + 2),
-      }
-    }
-  }
-
-  return { kind: 'other', title: '步骤', body: step }
-}
-
-const parsedSteps = computed(() => props.steps.map(parseStep))
-
-const summaryText = computed(() => {
-  const toolCount = props.toolsUsed.length
-  const stepCount = props.steps.length
-  if (!stepCount) return '查看 Agent 执行过程'
-  if (toolCount) return `Agent 执行了 ${stepCount} 步 · 调用 ${toolCount} 个工具`
-  return `Agent 执行了 ${stepCount} 步`
-})
+import { computed } from 'vue'
+import { ChevronDown, CircleCheck, CircleAlert, LoaderCircle } from '@lucide/vue'
+const props = defineProps({ tools: Object, progress: String, running: Boolean, elapsed: Number })
+const labels = { resolve_stock_code: '证券代码', role_play_investor: '投资人评审' }
+const rows = computed(() => Object.values(props.tools || {}))
+const finished = computed(() => rows.value.filter(tool => tool.status !== '执行中').length)
 </script>
 
 <template>
-  <details ref="detailsRef" class="agent-steps">
-    <summary>{{ summaryText }}</summary>
-    <ol class="agent-steps-list">
-      <li
-        v-for="(step, index) in parsedSteps"
-        :key="index"
-        class="agent-step"
-        :class="`agent-step--${step.kind}`"
-      >
-        <div class="agent-step-title">{{ step.title }}</div>
-        <pre v-if="step.body" class="agent-step-body">{{ step.body }}</pre>
+  <details v-if="rows.length || running" class="steps" :open="running && rows.length > 0 && !/预览/.test(progress)">
+    <summary :tabindex="rows.length ? 0 : -1" @click="!rows.length && $event.preventDefault()">
+      <LoaderCircle class="spin" v-if="running" :size="16"/><CircleCheck v-else :size="16"/>
+      <span role="status">{{ running ? progress : '分析完成' }}</span>
+      <span v-if="rows.length">工具 {{ finished }}/{{ rows.length }}</span>
+      <span v-if="running">{{ elapsed }} 秒</span>
+      <ChevronDown v-if="rows.length" :size="15"/>
+    </summary>
+    <ul v-if="rows.length">
+      <li v-for="tool in rows" :key="tool.id" :class="{ warning: ['有提示', '失败'].includes(tool.status) }">
+        <LoaderCircle v-if="tool.status === '执行中'" class="spin" :size="14"/>
+        <CircleCheck v-else-if="tool.status === '完成'" :size="14"/>
+        <CircleAlert v-else :size="14"/>
+        {{ labels[tool.name] || tool.label }} {{ tool.code }}
+        <span>{{ tool.status }}</span>
       </li>
-    </ol>
+    </ul>
   </details>
 </template>

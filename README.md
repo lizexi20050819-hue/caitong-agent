@@ -410,6 +410,8 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8001
 cd frontend-vue && npm run dev
 ```
 
+如果本机已有 Docker 服务，可直接访问 http://127.0.0.1/ 。开发时要让 Vite 使用相同的后端和数据库，在 `frontend-vue/.env.development.local` 中设置 `CAITONG_DEV_PROXY=http://127.0.0.1`，无需另启 Python。未设置时仍代理至本机 8001 端口。
+
 | 地址 | 用途 |
 |------|------|
 | http://localhost:5173 | Vue 前端 |

@@ -46,6 +46,10 @@ export function renderMarkdown(text) {
   const prepared = moveComprehensiveScoreFirst(text)
   const html = marked.parse(prepared, { async: false })
   return DOMPurify.sanitize(html, {
-    USE_PROFILES: { html: true },
+    ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'strong', 'b', 'em', 'i', 'del', 's',
+      'ul', 'ol', 'li', 'blockquote', 'br', 'hr', 'pre', 'code', 'table', 'thead', 'tbody', 'tr',
+      'td', 'th', 'a', 'sub', 'sup', 'small', 'details', 'summary'],
+    ALLOWED_ATTR: ['href', 'title', 'start', 'colspan', 'rowspan'],
+    ALLOW_DATA_ATTR: false,
   })
 }

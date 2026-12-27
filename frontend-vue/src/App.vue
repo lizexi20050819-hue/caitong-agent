@@ -1,9 +1,12 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import MarkdownContent from './components/MarkdownContent.vue'
 import { readEvents } from './utils/runStream.js'
-import Account from './components/Account.vue'
-import ReportEvidence from './components/ReportEvidence.vue'
+import { CalendarDays, ChevronRight, CircleAlert, Menu, PanelLeftOpen, Plus, Square, X, LoaderCircle, PanelsTopLeft } from '@lucide/vue'
+import HistoryPanel from './components/HistoryPanel.vue'
+import Preferences from './components/Preferences.vue'
+import ResearchHome from './components/ResearchHome.vue'
+import Composer from './components/Composer.vue'
 import AgentSteps from './components/AgentSteps.vue'
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || ''
@@ -19,19 +22,65 @@ const error = ref('')
 
 const canSend = computed(() => input.value.trim().length > 0 && !loading.value)
 
-const statusLabel = computed(() => {
-  if (loading.value) {
-    if (!activeRun.value) return progress.value
-    const state = progress.value
-    return `${state} ${elapsed.value} 秒`
+const current = computed(() => conversations.value.find(c => c.conversation_id === activeConversationId.value))
+const home = computed(() => !messages.value.length)
+const retry = computed(() => !loading.value && ['pending', 'failed', 'cancelled', 'timeout'].includes(activeConversationStatus.value))
+const status = { cancelled: '分析已取消', timeout: '分析超时', failed: '分析未完成', pending: '等待回复' }
+
+const mobileQuery = matchMedia('(max-width: 800px)')
+const mobile = ref(mobileQuery.matches)
+const collapsed = ref(false)
+const drawer = ref(false)
+const history = ref(null)
+const editor = ref(null)
+const thread = ref(null)
+const away = ref(false)
+const large = ref(localStorage.getItem('caitong.large') === 'true')
+const enterSend = ref(localStorage.getItem('caitong.enterSend') !== 'false')
+watch(large, value => localStorage.setItem('caitong.large', value))
+watch(enterSend, value => localStorage.setItem('caitong.enterSend', value))
+const today = () => new Intl.DateTimeFormat('zh-CN', {
+  month: 'long', day: 'numeric', weekday: 'long', timeZone: 'Asia/Shanghai',
+}).format(new Date()).replace('星期', ' 星期')
+const date = ref(today())
+
+function breakpoint() {
+  mobile.value = mobileQuery.matches
+  drawer.value = false
+}
+function toggleHistory() {
+  if (mobile.value) drawer.value = !drawer.value
+  else collapsed.value = !collapsed.value
+}
+function keyboard(event) {
+  if (document.querySelector('dialog[open], :popover-open')) return
+  if (event.key === 'Escape') drawer.value = false
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    collapsed.value = false
+    drawer.value = mobile.value
+    history.value.focusSearch()
   }
-  if (!activeConversationId.value) return '新对话'
-  if (activeConversationStatus.value === 'cancelled') return '已取消'
-  if (activeConversationStatus.value === 'timeout') return '已超时'
-  if (activeConversationStatus.value === 'pending') return '等待回复'
-  if (activeConversationStatus.value === 'failed') return '分析未完成'
-  return '已连接历史'
-})
+}
+function scrollState() {
+  const el = thread.value
+  if (el) away.value = el.scrollHeight - el.scrollTop - el.clientHeight > 84
+}
+function latest() {
+  const el = thread.value
+  if (el) el.scrollTop = el.scrollHeight
+  away.value = false
+}
+function showQuestion() {
+  nextTick(() => {
+    const questions = thread.value?.querySelectorAll('.user')
+    questions?.[questions.length - 1]?.scrollIntoView({ block: 'start' })
+    scrollState()
+  })
+}
+watch(() => messages.value.at(-1)?.content, () => {
+  if (activeRun.value && !away.value) latest()
+}, { flush: 'post' })
 
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -58,19 +107,25 @@ async function refreshConversations() {
   try {
     const data = await request('/api/chat/list')
     if (version !== historyVersion) return
+    if (error.value.startsWith('加载历史失败')) error.value = ''
     conversations.value = data.conversations || []
     const active = conversations.value.find((item) => item.conversation_id === activeConversationId.value)
     if (active) {
       activeConversationStatus.value = active.status || 'ready'
     }
   } catch (err) {
-    error.value = `加载历史失败：${err.message}`
+    if (version === historyVersion) error.value = `加载历史失败：${err.message}`
   } finally {
     if (version === historyVersion) loadingHistory.value = false
   }
 }
 
 function newConversation() {
+  drawer.value = false
+  input.value = ''
+  away.value = false
+  disconnected.value = false
+  history.value?.reset()
   sessionStorage.removeItem(storedId)
   activeConversationId.value = ''
   activeConversationStatus.value = 'ready'
@@ -83,9 +138,11 @@ async function loadConversation(conversationId) {
 
   error.value = ''
   loading.value = true
+  drawer.value = false
   progress.value = '加载对话…'
   try {
     const data = await request(`/api/chat/${conversationId}`)
+    disconnected.value = false
     sessionStorage.setItem(storedId, conversationId)
     activeConversationId.value = data.conversation_id
     activeConversationStatus.value = data.status || 'ready'
@@ -93,10 +150,9 @@ async function loadConversation(conversationId) {
       role: message.role,
       content: message.content,
       evidence: message.evidence,
-      thinking: [],
-      toolsUsed: [],
     }))
     loading.value = false
+    showQuestion()
     if (data.active_run_id) await follow(data.active_run_id)
   } catch (err) {
     loading.value = false
@@ -105,11 +161,6 @@ async function loadConversation(conversationId) {
 }
 
 async function deleteConversation(conversationId) {
-  const target = conversations.value.find((item) => item.conversation_id === conversationId)
-  const label = target?.preview || conversationId
-  const confirmed = window.confirm(`确定删除这条对话吗？\n\n${label}\n\n删除后无法恢复。`)
-  if (!confirmed) return
-
   error.value = ''
   try {
     const result = await request(`/api/chat/${conversationId}`, { method: 'DELETE' })
@@ -138,12 +189,6 @@ function handleSSEEvent(eventType, data, msgIndex) {
     case 'tool_state':
       msg.toolStates[data.id] = data
       break
-    case 'plan':
-    case 'reasoning':
-    case 'tool_result':
-    case 'compacted':
-      msg.thinking.push(eventType === 'tool_result' ? `🔧 ${data.name}\n${data.preview}` : data.message || data.step || data.text || '')
-      break
     case 'delta':
       progress.value = '生成预览，数字待核对…'
       msg.content += data.text || ''
@@ -151,7 +196,7 @@ function handleSSEEvent(eventType, data, msgIndex) {
     case 'done':
       msg.content = data.response ?? msg.content
       msg.evidence = data.evidence
-      msg.toolsUsed = data.tools_used || []
+      if (!away.value && (msg.content.length > 600 || msg.evidence)) showQuestion()
       if (data.conversation_id) {
         activeConversationId.value = data.conversation_id
       }
@@ -169,6 +214,7 @@ function handleSSEEvent(eventType, data, msgIndex) {
   }
 }
 
+const disconnected = ref(false)
 const activeRun = ref('')
 const progress = ref('')
 const elapsed = ref(0)
@@ -199,6 +245,7 @@ async function cancelRun() {
 }
 
 async function follow(runId) {
+  disconnected.value = false
   activeRun.value = runId
   loading.value = true
   progress.value = '排队中…'
@@ -212,7 +259,7 @@ async function follow(runId) {
   connection = controller
   const cursor = { value: 0 }
   const index = messages.value.length
-  messages.value.push({ role: 'assistant', content: '', thinking: [], toolsUsed: [], toolStates: {} })
+  messages.value.push({ role: 'assistant', content: '', toolStates: {} })
   let failures = 0
   while (!controller.signal.aborted) {
     const attempt = new AbortController()
@@ -240,11 +287,12 @@ async function follow(runId) {
       clearTimeout(connectTimer)
       if (++failures > 5) {
         messages.value.splice(index, 1)
-        error.value = '暂时无法连接。再次打开这条对话即可查看任务状态。'
+        disconnected.value = true
+        error.value = '暂时无法连接，请重新查看任务状态。'
         loading.value = false
         break
       }
-      progress.value = '重新连接…'
+      progress.value = '正在重新连接（' + failures + '/5）'
       await new Promise(resolve => setTimeout(resolve, Math.min(5000, 500 * 2 ** failures)))
     } finally {
       clearTimeout(connectTimer)
@@ -281,10 +329,11 @@ async function submit(content) {
     sessionStorage.setItem(storedId, run.conversation_id)
     activeConversationStatus.value = 'pending'
     if (content) {
-      messages.value.push({ role: 'user', content, thinking: [], toolsUsed: [] })
-      input.value = ''
+      messages.value.push({ role: 'user', content })
+      if (input.value.trim() === content) input.value = ''
     }
     refreshConversations()
+    showQuestion()
     await follow(run.run_id)
   } catch (err) {
     error.value = err.message
@@ -306,16 +355,21 @@ function changeAccount() {
 
 let refreshTimer
 onUnmounted(() => {
+  mobileQuery.removeEventListener('change', breakpoint)
+  document.removeEventListener('keydown', keyboard)
   clearInterval(refreshTimer)
   clearInterval(elapsedTimer)
   connection?.abort()
 })
 
 onMounted(async () => {
+  mobileQuery.addEventListener('change', breakpoint)
+  document.addEventListener('keydown', keyboard)
   progress.value = '加载历史…'
   await refreshConversations()
   loading.value = false
   refreshTimer = setInterval(() => {
+    date.value = today()
     if (!loadingHistory.value && !document.hidden && conversations.value.some(
       c => c.status === 'pending' && c.conversation_id !== activeConversationId.value
     )) refreshConversations()
@@ -326,125 +380,77 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <span class="brand-mark">财</span>
-        <div>
-          <h1>财通Agent</h1>
-          <p>A 股 LLM 投研助手</p>
-        </div>
-      </div>
-
-      <Account :request="request" :disabled="loading || loadingHistory" @changed="changeAccount" />
-      <button class="primary-button" type="button" :disabled="loading" @click="newConversation">新对话</button>
-
-      <div class="history-header">
-        <span>历史对话</span>
-        <button type="button" :disabled="loadingHistory" @click="refreshConversations">
-          {{ loadingHistory ? '刷新中' : '刷新' }}
-        </button>
-      </div>
-
-      <div class="conversation-list">
-        <p v-if="!conversations.length" class="empty-hint">暂无历史，先问一个问题。</p>
-
-        <article
-          v-for="conversation in conversations"
-          :key="conversation.conversation_id"
-          class="conversation-item"
-          :class="{
-            active: conversation.conversation_id === activeConversationId,
-            pending: conversation.status === 'pending',
-          }"
-        >
-          <button
-            type="button"
-            :disabled="loading"
-            @click="loadConversation(conversation.conversation_id)"
-          >
-            {{ conversation.preview || conversation.conversation_id }}
-          </button>
-          <button
-            class="delete-button"
-            type="button"
-            title="删除对话"
-            :disabled="loading"
-            @click="deleteConversation(conversation.conversation_id)"
-          >
-            删除
-          </button>
-        </article>
-      </div>
+  <main class="app-shell" :class="{ collapsed, drawer, large }">
+    <button v-if="drawer" class="scrim" aria-label="关闭侧边栏" @click="drawer = false"/>
+    <aside class="sidebar" v-show="mobile ? drawer : !collapsed" aria-label="投研导航">
+      <HistoryPanel ref="history" :mobile="mobile" :request="request" :loading="loading" :refreshing="loadingHistory"
+        :conversations="conversations" :active="activeConversationId" @close="toggleHistory" @refresh="refreshConversations"
+        @new="newConversation" @load="loadConversation" @delete="deleteConversation" @changed="changeAccount"/>
     </aside>
 
-    <section class="chat-panel">
-      <header class="chat-header">
-        <div>
-          <p class="eyebrow">多轮对话</p>
-          <h2>输入股票、ETF 或追问上下文</h2>
+    <section class="workspace" :inert="drawer">
+      <header class="topbar">
+        <button v-if="collapsed || mobile" class="icon" title="展开侧边栏" aria-label="展开侧边栏" @click="toggleHistory">
+          <Menu v-if="mobile"/><PanelLeftOpen v-else/>
+        </button>
+        <PanelsTopLeft v-else :size="18"/>
+        <strong v-if="!mobile || home">{{ mobile ? '财通 Agent' : '投研工作台' }}</strong>
+        <ChevronRight v-if="!home && !mobile" :size="14"/>
+        <span v-if="!home" class="truncate">{{ messages[0]?.content || current?.preview }}</span>
+        <div class="top-actions">
+          <template v-if="activeRun">
+            <button class="secondary" @click="background" :disabled="stopping">后台运行</button>
+            <button class="secondary danger" @click="cancelRun" :disabled="stopping"><Square :size="12"/>{{ stopping ? '取消中…' : '取消分析' }}</button>
+          </template>
+          <template v-else>
+            <span v-if="!mobile" class="date" title="北京时间"><CalendarDays :size="15"/>{{ date }}</span>
+            <button v-if="(collapsed || mobile) && !home" class="icon" aria-label="新对话" :disabled="loading" @click="newConversation"><Plus/></button>
+            <Preferences v-model:large="large" v-model:enter-send="enterSend"/>
+          </template>
         </div>
-        <button
-          v-if="!loading && ['pending', 'failed', 'cancelled', 'timeout'].includes(activeConversationStatus)"
-          type="button"
-          class="primary-button"
-          @click="submit(null)"
-        >重新生成</button>
-        <div class="run-actions" v-if="activeRun">
-          <button @click="background" :disabled="stopping">后台运行</button>
-          <button @click="cancelRun" :disabled="stopping">{{ stopping ? '取消中…' : '取消分析' }}</button>
-        </div>
-        <span class="status-pill" role="status" :class="{ pending: loading }">{{ statusLabel }}</span>
       </header>
-
-      <p v-if="error" class="error-banner">{{ error }}</p>
-
-      <div class="messages">
-        <div v-if="!messages.length" class="welcome-card">
-          <h3>可以这样问</h3>
-          <button type="button" @click="input = '分析一下贵州茅台'">分析一下贵州茅台</button>
-          <button type="button" @click="input = '沪深300ETF 值得买吗'">沪深300ETF 值得买吗</button>
-          <button type="button" @click="input = '600519 北向资金怎么看'">600519 北向资金怎么看</button>
-        </div>
-
-        <article v-for="(message, index) in messages" :key="index" class="message" :class="message.role">
-          <div class="message-role">{{ message.role === 'user' ? '你' : 'Agent' }}</div>
-          <p v-if="message.role === 'assistant' && !message.content && loading" class="message-content">
-            {{ progress }}
-            <small v-if="elapsed >= 15">可以切换到后台运行，稍后从历史对话查看结果。</small>
-          </p>
-          <MarkdownContent
-            v-else-if="message.role === 'assistant'"
-            class="message-content"
-            :content="message.content"
-          />
-          <p v-else class="message-content">{{ message.content }}</p>
-
-          <ul v-if="message.toolStates && Object.keys(message.toolStates).length" class="tool-status">
-            <li v-for="tool in message.toolStates" :key="tool.id">
-              {{ tool.label }} {{ tool.code }} · {{ tool.status }}
-            </li>
-          </ul>
-          <ReportEvidence v-if="message.evidence?.snapshots?.length" :evidence="message.evidence" />
-          <AgentSteps
-            v-if="message.thinking?.length"
-            :steps="message.thinking"
-            :tools-used="message.toolsUsed"
-          />
-        </article>
-
+      <div class="notice" v-if="error || retry" role="alert">
+        <CircleAlert :size="17"/><span>{{ error || status[activeConversationStatus] }}</span>
+        <button v-if="disconnected" :disabled="loading" @click="loadConversation(activeConversationId)">重新连接</button>
+        <button v-else-if="retry" @click="submit(null)">重新生成</button>
+        <button v-if="error" class="icon" aria-label="关闭提示" @click="error = ''"><X :size="15"/></button>
+      </div>
+      <div class="notice pending" v-else-if="loading && !activeRun" role="status">
+        <LoaderCircle class="spin" :size="16"/>{{ progress }}
       </div>
 
-      <form class="composer" @submit.prevent="sendMessage">
-        <textarea
-          v-model="input"
-          maxlength="4000"
-          rows="2"
-          placeholder="输入你的问题，例如：分析一下贵州茅台"
-          @keydown.enter.exact.prevent="sendMessage"
-        />
-        <button type="submit" :disabled="!canSend">{{ loading ? '发送中' : '发送' }}</button>
-      </form>
+      <div v-if="home" class="start-scroll">
+        <div class="start">
+          <ResearchHome @choose="editor.choose($event)">
+            <Composer ref="editor" home v-model="input" :enter-send="enterSend" :loading="loading" @send="sendMessage"/>
+          </ResearchHome>
+        </div>
+      </div>
+      <template v-else>
+        <div class="messages" ref="thread" @scroll.passive="scrollState">
+          <div class="transcript">
+            <article v-for="(message, index) in messages" :key="activeConversationId + index" :class="message.role">
+              <p v-if="message.role === 'user'">{{ message.content }}</p>
+              <template v-else>
+                <div class="author">
+                  <img src="/favicon.svg" alt="" width="23" height="23"/>财通 Agent
+                  <AgentSteps :tools="message.toolStates" :progress="progress" :elapsed="elapsed"
+                    :running="!!activeRun && index === messages.length - 1"/>
+                </div>
+                <small v-if="!message.content && elapsed >= 15 && activeRun" class="wait-hint">
+                  可切换至后台运行，稍后从历史对话查看结果。
+                </small>
+                <MarkdownContent v-if="message.content" :content="message.content"
+                  :streaming="!!activeRun && index === messages.length - 1" :evidence="message.evidence"/>
+              </template>
+            </article>
+          </div>
+        </div>
+        <div class="dock">
+          <Composer ref="editor" :preview="!!activeRun && !!messages.at(-1)?.content" :away="away" @latest="latest" v-model="input" :enter-send="enterSend" :loading="loading" @send="sendMessage"/>
+        </div>
+      </template>
+      <footer>内容由 AI 生成，仅供研究参考，不构成投资建议</footer>
     </section>
   </main>
 </template>
