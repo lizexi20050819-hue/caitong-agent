@@ -75,7 +75,16 @@ def _load_prompt(name: str, default: str) -> str:
 
 SYSTEM_PROMPT = _load_prompt("system", _SYSTEM_DEFAULT)
 _PLAN_INSTRUCTION = _load_prompt("plan", _PLAN_DEFAULT)
-_VERIFY_INSTRUCTION = _load_prompt("verify", _VERIFY_DEFAULT)
+_REPORT_RULES = (
+    "单只股票的深度投研报告或明确要求评分时，开头用「### 综合评分」下一行「**整数/100**」；"
+    "正文必须有一张 Markdown 评分表，表头严格为 |维度|权重|得分|依据|，"
+    "权重为整数分，合计100，各项得分为0至该项权重的整数，直接相加即总分，不重复写总分或另行扣分。"
+    "年度数据按年份逐项对应营收同比历史(%)、归母净利润同比历史(%)，有值必须使用，"
+    "并注明同比按相邻年报原值计算。多个年度的财务表按年度、营收、营收同比、归母净利润、"
+    "归母净利润同比、加权ROE列示。同比为空才标为暂无数据，不能将该年计入连续增长年数。"
+    "行情源PB与PB(MRQ)分别标明口径。"
+)
+_VERIFY_INSTRUCTION = _load_prompt("verify", _VERIFY_DEFAULT) + "\n" + _REPORT_RULES
 
 _STOCK_CODE_RE = re.compile(r"\b\d{6}\b")
 
@@ -387,7 +396,7 @@ _FORMAT_CORRECTION = """你的上一条回复缺少「综合评分」模块。�
 ### 综合评分
 **XX/100** — 看多/中性/看空（一句话理由）
 
-然后保留你原有的分析内容。不要删除任何已有内容，只把评分模块加在最前面。"""
+保留原有分析内容，检查并补齐评分依据。""" + _REPORT_RULES
 
 
 def _needs_scoring_block(text: str) -> bool:
@@ -402,7 +411,7 @@ async def _enforce_output_format(
 ) -> str:
     """If the verified output looks like a full analysis but lacks a scoring
     block, issue a one-shot correction.  Skips for short / follow-up replies."""
-    if not _needs_scoring_block(verified) or not re.search("完整|综合|全面|评分", _latest_user_message(messages)):
+    if not _needs_scoring_block(verified) or not re.search("完整分析|综合分析|全面分析|深度投研报告|评分", _latest_user_message(messages)):
         return verified
 
     correction_messages = list(messages) + [
@@ -736,10 +745,10 @@ _WRITE_ONCE = (
     "请直接写给用户。先在内部逐项核对本轮数据、单位、日期和标的，"
     "只输出一次最终答复。无依据的判断删去，缺失项明确说明。"
     "优先回答所问，单项和追问只写结论、两条依据和风险，约150字。综合或比较约400字。"
-    "只有原问题明确要求评分、全面分析或综合分析才写一项综合评分。追问不要重写报告。"
+    "只有原问题明确要求评分、深度投研报告、全面分析或综合分析才写一项综合评分。追问不要重写报告。"
     "核对年度序列后才能概括趋势，不得杜撰极值日期、除息日、资金身份或机构一致意见。"
     "区分增速转负与金额转负。多期PE(TTM)逐行注明数据日期，PB(MRQ)必须写完整。"
-)
+) + _REPORT_RULES
 
 
 def _codes_in(query: str) -> set[str]:

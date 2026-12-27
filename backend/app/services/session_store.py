@@ -124,7 +124,7 @@ def ui_messages(
 def history_snapshot(cid, owner):
     # A single statement sees the same commit for messages, status and active ID.
     with session() as db:
-        rows = db.execute(sa.select(Conversation.status, Conversation.preview, Run.id, Message.payload)
+        rows = db.execute(sa.select(Conversation.status, Conversation.preview, Run.id, Run.started, Message.payload)
             .select_from(Conversation)
             .outerjoin(Run, sa.and_(Run.conversation_id == Conversation.id,
                                     Run.owner == owner, Run.status.in_(ACTIVE)))
@@ -133,8 +133,9 @@ def history_snapshot(cid, owner):
             .order_by(Message.position)).all()
         if not rows:
             return None
-        status, preview, rid, _ = rows[0]
+        status, preview, rid, started, _ = rows[0]
         return {"conversation_id": cid, "status": status, "preview": preview,
+                "elapsed_seconds": max(0, time.time() - started) if started is not None else None,
                 "active_run_id": rid, "messages": _visible(r.payload for r in rows if r.payload)}
 
 

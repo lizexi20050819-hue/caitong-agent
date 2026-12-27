@@ -211,6 +211,7 @@ def describe(owner, rid):
             raise HTTPException(404, "任务不存在")
         run, job = pair
         result = {"run_id": rid, "conversation_id": run.conversation_id, "status": run.status,
+                  "elapsed_seconds": max(0, (run.finished or time.time()) - run.started),
                   "submitted": run.started, "finished": run.finished, "usage": usage(db, rid)}
         if run.status not in config.ACTIVE:
             result["result"] = db.get(RunEvent, (rid, job.sequence)).payload

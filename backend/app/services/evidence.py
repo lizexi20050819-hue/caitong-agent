@@ -3,6 +3,7 @@ import math
 import re
 from datetime import date, datetime, timedelta
 from .trading import session_state, previous_session
+from .report_checks import reconcile
 
 from pydantic import BaseModel, Field
 
@@ -223,6 +224,18 @@ def _annual_flags(text, snapshots):
     """Only verify explicit streaks against consecutive, aligned annual reports."""
     financials = next((s["fields"] for s in snapshots if s.get("tool") == "get_financials"), {})
     years = financials.get("年份") or []
+    # A range of YoY claims needs a prior-year baseline even for its first year.
+    for start, end, subject in re.findall(
+            r"(\d{4})\s*年?\s*[—–\-至]\s*(\d{4})\s*年\s*"
+            r"(营收(?:与|和|、|及)(?:归母)?净利润)(?:均|双双)?(?:连续[一二两三四五六\d]+年)?"
+            r"(?:双位数|两位数)增长", text.replace("**", "")):
+        for key in ("营收同比历史(%)", "归母净利润同比历史(%)"):
+            by_year = dict(zip(years, financials.get(key) or []))
+            if int(end) - int(start) not in range(len(years)) or not all(
+                    isinstance(by_year.get(str(y)), (int, float)) and by_year[str(y)] >= 10
+                    for y in range(int(start), int(end) + 1)):
+                yield f"{start}至{end}年{subject}双位数增长缺少完整同比依据"
+                break
     for year, subject in re.findall(
             r"(\d{4})\s*年\s*(营收(?:、|与|和|及)(?:归母)?(?:净利润|净利|利润))(?:首次|同步|同时|均|双双)*转负", text):
         if year not in years:
@@ -276,7 +289,7 @@ def audit(text, snapshots):
             raw = match.group(1)
             tolerance = 0.5 * 10 ** -len(raw.partition(".")[2])
             prefix = match.string[match.string.rfind("\n", 0, match.start()) + 1:match.start()]
-            if key == "PB" and re.search(r"行情源?\s*$", prefix):
+            if key == "PB" and re.search(r"行情(?:源|口径)?\s*$", prefix):
                 values = {s["fields"]["PB"] for s in snapshots if s.get("tool") == "get_market_data"
                           and isinstance(s["fields"].get("PB"), (float, int))}
             if key == "PE(TTM)" and len(values) > 1:
@@ -284,7 +297,7 @@ def audit(text, snapshots):
                 if len(dates) == 1:
                     values = {s["fields"][key] for s in snapshots if str(s.get("as_of"))[:10] in dates
                               and isinstance(s["fields"].get(key), (float, int))}
-                elif any(math.isclose(float(raw), v, abs_tol=tolerance + 1e-8) for v in values):
+                elif len({str(s.get("as_of"))[:10] for s in snapshots if key in s["fields"]}) > 1:
                     flags.append("PE(TTM) 有多个采集值，请核对行情与估值日期")
                     continue
             if "主力净流入" in key:
@@ -298,14 +311,16 @@ def audit(text, snapshots):
                 flags.append(f"{key} {raw} 缺少本次数据支持")
             elif key == "PB" and len(values) > 1:
                 flags.append("市净率存在行情与 MRQ 两种口径，请对照数据依据")
-            elif len(values) > 1 or not math.isclose(float(raw), next(iter(values)), abs_tol=tolerance + 1e-8):
+            elif not all(math.isclose(float(raw), v, rel_tol=0, abs_tol=tolerance + 1e-8) for v in values):
                 flags.append(f"{key} 报告写作 {raw}，采集值为 " + " / ".join(map(str, sorted(values))))
     return list(dict.fromkeys(flags))[:8]
 
 
 def attach(ctx, data):
-    flags = audit(data["response"], ctx.snapshots)
-    if not flags and not ctx.snapshots and not ctx.auxiliary:
+    original = data["response"]
+    data["response"], flags = reconcile(original, ctx.snapshots)
+    flags.extend(audit(data["response"], ctx.snapshots))
+    if not flags and not ctx.snapshots and not ctx.auxiliary and original == data["response"]:
         return
     evidence = {"version": 3, "snapshots": ctx.snapshots + ctx.auxiliary, "flags": flags}
     data["evidence"] = evidence
@@ -315,3 +330,5 @@ def attach(ctx, data):
         data["response"] = "> **含过期缓存，请核对数据日期，不能作为实时行情。**\n\n" + data["response"]
     if ctx.messages and ctx.messages[-1].get("role") == "assistant":
         ctx.messages[-1].update(content=data["response"], _evidence=evidence)
+    if data.get("conclusion") == original:
+        data["conclusion"] = data["response"]

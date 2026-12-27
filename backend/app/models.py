@@ -70,3 +70,4 @@ class ChatHistoryResponse(BaseModel):
     status: str = "ready"
     messages: list[ChatMessage] = Field(default_factory=list)
     active_run_id: str | None = None
+    elapsed_seconds: float | None = None

@@ -24,6 +24,19 @@ def fetch_financials(ticker: str, current_price: float | None = None) -> dict[st
     return safe_fetch(lambda: _fetch(code, current_price), default={})
 
 
+def _growth_history(rows, field):
+    """Align each YoY with its report year. Never bridge a missing year."""
+    history = []
+    previous_year = previous = None
+    for row in rows:
+        year = int(str(row["REPORT_DATE"])[:4])
+        value = to_num(row.get(field))
+        valid = previous_year == year - 1 and previous is not None and previous > 0 and value is not None
+        history.append(round((value / previous - 1) * 100, 2) if valid else None)
+        previous_year, previous = year, value
+    return history
+
+
 def _fetch(code: str, current_price: float | None) -> dict:
     out: dict[str, Any] = {}
 
@@ -57,12 +70,11 @@ def _fetch(code: str, current_price: float | None) -> dict:
         ]
 
         # Compare consecutive reports in yuan, before rounding to display units.
-        if len(income_rows) >= 2 and int(out["financial_years"][-1]) - int(out["financial_years"][-2]) == 1:
-            for field, key in (("TOTAL_OPERATE_INCOME", "revenue_growth"),
-                               ("PARENT_NETPROFIT", "net_profit_growth")):
-                old, new = [to_num(r.get(field)) for r in income_rows[-2:]]
-                if old and old > 0 and new is not None:
-                    out[key] = round((new / old - 1) * 100, 2)
+        for field, key in (("TOTAL_OPERATE_INCOME", "revenue_growth"),
+                           ("PARENT_NETPROFIT", "net_profit_growth")):
+            rates = _growth_history(income_rows[-6:], field)
+            out[key + "_history"] = rates
+            out[key] = rates[-1]
 
         # Latest income row for margins
         latest_inc = income_rows[-1]

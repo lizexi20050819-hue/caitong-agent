@@ -153,7 +153,7 @@ async function loadConversation(conversationId) {
     }))
     loading.value = false
     showQuestion()
-    if (data.active_run_id) await follow(data.active_run_id)
+    if (data.active_run_id) await follow(data.active_run_id, data.elapsed_seconds)
   } catch (err) {
     loading.value = false
     error.value = `打开对话失败：${err.message}`
@@ -244,17 +244,18 @@ async function cancelRun() {
   }
 }
 
-async function follow(runId) {
+async function follow(runId, elapsedSeconds = 0) {
   disconnected.value = false
   activeRun.value = runId
   loading.value = true
   progress.value = '排队中…'
-  const opened = Date.now()
-  elapsed.value = 0
+  const opened = performance.now() - elapsedSeconds * 1000
+  const updateElapsed = () => {
+    elapsed.value = Math.floor((performance.now() - opened) / 1000)
+  }
   clearInterval(elapsedTimer)
-  elapsedTimer = setInterval(() => {
-    elapsed.value = Math.floor((Date.now() - opened) / 1000)
-  }, 1000)
+  updateElapsed()
+  elapsedTimer = setInterval(updateElapsed, 1000)
   const controller = new AbortController()
   connection = controller
   const cursor = { value: 0 }
@@ -334,7 +335,7 @@ async function submit(content) {
     }
     refreshConversations()
     showQuestion()
-    await follow(run.run_id)
+    await follow(run.run_id, run.elapsed_seconds)
   } catch (err) {
     error.value = err.message
     loading.value = false

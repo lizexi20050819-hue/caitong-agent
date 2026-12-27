@@ -33,6 +33,17 @@ def test_concurrent_replay(monkeypatch):
     assert sum(created for _, created in attempts) == 1
 
 
+def test_resume_uses_original_start_time(client):
+    rid, cid = create(client)
+    from backend.app.db import Run
+    with session() as db, db.begin():
+        db.get(Run, rid).started -= 26
+    for path in ("/api/chat/" + cid, "/api/runs/" + rid):
+        assert client.get(path).json()["elapsed_seconds"] >= 26
+    client.post("/api/runs/" + rid + "/cancel")
+    assert client.get("/api/chat/" + cid).json()["elapsed_seconds"] is None
+
+
 def test_cancel_queued_and_isolation(client):
     rid, cid = create(client)
     path = "/api/runs/" + rid
