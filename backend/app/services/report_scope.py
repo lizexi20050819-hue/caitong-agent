@@ -59,8 +59,16 @@ def index_family(query: str) -> str | None:
     return None
 
 
-# Match whole phrases before particles such as 买、什么、的. Any unmatched
-# name (even a short one) prevents automatically binding a previous code.
+# Only the deterministic tool shortcut needs a fully recognised question.
+# Conversational replies with unknown wording can still use topic hints.
+_FRAMING = re.compile(
+    r"直接|明确|简单|干脆|到底|究竟|就说|直说|告诉我|回答我|我想知道|我只想知道|"
+    r"给我个结论|给我一个结论|能否|麻烦你?|说白了|你建议|你觉得|你认为|能不能|可不可以|"
+    r"请问|帮我|请|[，,。？?、！!\s]")
+_CONTINUATION = re.compile(
+    r"^(?:那|所以|如果|假如|要是|比如|那么|不过|但|可我|我|你|为啥|怎么|还能|还有|接着|"
+    r"现在|目前|后面|接下来|具体|再|说|换句话|按|基于|结合|照你|根据|到底|用|能否|能不能|第[一二三四五六七八九十\d])")
+_SWITCH = re.compile(r"换成|换一?只|换个标的|改看|改成|另一个标的|不看.+看")
 _FOLLOWUP_WORDS = re.compile(
     r"为什么|什么时候|怎么回事|怎么办|怎么看|怎么判断|怎么理解|什么意思|多少钱|"
     r"是不是|有没有|能不能|可不可以|适不适合|值不值得|要不要|该不该|好不好|贵不贵|大不大|高不高|"
@@ -68,7 +76,7 @@ _FOLLOWUP_WORDS = re.compile(
     r"近期|最近|近|过去|现在|目前|当前|最新|今天|今年|去年|短期|长期|短线|长线|后续|之后|接下来|"
     r"[一二三四五六十两\d]+[日天月年季度]|"
     r"怎么样|如何|多少|还有|哪些|什么|有无|是否|值得|适合|合适|可以|应该|投资价值|机会|时机|时候|价位|"
-    r"涨|跌|空间|潜力|理由|原因|给出|风险|业绩|展望|前景|增速|"
+    r"上涨|下跌|涨到|跌到|回调到|回调|等到|已经|如果|我|等|涨|跌|空间|潜力|理由|原因|给出|风险|业绩|展望|前景|增速|"
     r"它|这只股(?:票)?|这个|这家|该股|那|还|能|会|要|不|是|个|好|大|高|低|贵|便宜|了|的|呢|吧|吗|啊|么|和|与|"
     r"[，,。？?、！!\s]")
 _METRICS = re.compile("|".join((*_STOCK.values(), *_FUND.values(), "PE|PB|市盈率|市净率")), re.I)
@@ -78,7 +86,7 @@ def implicit_subject(query: str) -> bool:
     """True only when the entire question consists of known follow-up language."""
     if not query.strip() or _INDEX.search(query) or re.search(r"\d{6}", query):
         return False
-    rest = _METRICS.sub("", _TRADE.sub("", query))
+    rest = _METRICS.sub("", _TRADE.sub("", _FRAMING.sub("", query)))
     return not _FOLLOWUP_WORDS.sub("", rest)
 
 
@@ -94,11 +102,20 @@ def needs_history(query: str) -> bool:
         if re.search(r"两者|这两只|它|上一个|^(?:请|再|帮我|拿)?(?:和|与|跟)", query):
             return True
         return not re.search(r"和|与|跟|、|vs", query, re.I)
-    if re.search(r"(?<!\d)\d{6}(?!\d)", query) or _INDEX.search(query):
+    if re.search(r"(?<!\d)\d{6}(?!\d)", query) or _INDEX.search(query) or _SWITCH.search(query):
         return False
+    if implicit_subject(query):
+        return True
+    # A name before an otherwise complete question is a new target, even
+    # when the question starts with a polite request ("告诉我比亚迪能不能买").
+    core = _FRAMING.sub("", query)
+    if re.match(r"^(?:分析|看看|查下|查一下|研究|评估)", core):
+        return bool(re.search(r"它|这只|该股|这家|上次|刚才", core))
+    if _CONTINUATION.match(core) or _CONTINUATION.match(query.strip()):
+        return True
     if re.search(r"它|这(?:家|个|只|支|款)|该(?:股|公司|基金|ETF)|这股|上述|刚才|上一[个轮只]|前者|后者|第[一二三123]个", query, re.I):
         return True
-    return implicit_subject(query)
+    return False
 
 
 def dimensions(query: str, *, fund: bool) -> set[str] | None:

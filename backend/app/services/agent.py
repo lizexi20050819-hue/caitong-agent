@@ -512,18 +512,38 @@ TOOL_TIMEOUTS = {"resolve_stock_code": 6, "get_market_data": 25, "get_valuation"
 _SUBJECT_HINT = "【历史话题，仅用于理解指代，重新取数】"
 
 
+def _discussion_hint(item):
+    """Keep the gist of a verified report, excluding figures, tables and tool output."""
+    content = (item.get("content") or "").strip()
+    if not content.startswith("## 简明结论"):
+        return ""
+    brief = re.split(r"(?m)^\s*(?:#|\|)", content[len("## 简明结论"):].strip(), 1)[0]
+    brief = re.sub(r"[（(]\d{6}[）)]", "", brief)
+    brief = re.sub(r"\d+(?:[.,]\d+)*%?", "…", brief)
+    return " ".join(brief.split())[:300]
+
+
 def _previous_subject(history):
     """Cross text-only follow-ups, never a change of security or unresolved lookup."""
     codes = {}
     unresolved = False
+    brief = ""
     for item in reversed(history[:-1]):
         if item.get("role") == "user":
-            if codes:
-                return "、".join(codes)
             previous = str(item.get("content") or "")
-            if unresolved or not report_scope.implicit_subject(previous):
+            if codes:
+                if not brief and report_scope.trade_followup(previous):
+                    # Short answers have no report headings. Keep the topic, not raw answer text.
+                    brief = "上次提问：" + previous[:80]
+                break
+            explicit_codes = _codes_in(previous)
+            if (unresolved or explicit_codes or report_scope.COMPARE.search(previous)
+                    or not report_scope.needs_history(previous)):
                 # Older sessions may have only the question. Do not replay a prior answer or price.
-                return "、".join(sorted(_codes_in(previous))) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous[:120])
+                fallback = "、".join(sorted(explicit_codes)) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous[:120])
+                return fallback, ""
+            continue
+        if item.get("role") != "assistant":
             continue
         for snap in (item.get("_evidence") or {}).get("snapshots", []):
             code = str(snap.get("code"))
@@ -531,7 +551,9 @@ def _previous_subject(history):
                 codes[code] = None
             elif snap.get("tool") == report_scope.RESOLVE:
                 unresolved = True
-    return "、".join(codes)
+        if codes and not brief:
+            brief = _discussion_hint(item)
+    return "、".join(codes), brief if len(codes) == 1 else ""
 
 
 def fresh_context(history):
@@ -540,9 +562,12 @@ def fresh_context(history):
         return list(history)
     context = [{"role": "system", "content": SYSTEM_PROMPT}]
     if report_scope.needs_history(_latest_user_message(history)):
-        subject = _previous_subject(history)
+        subject, brief = _previous_subject(history)
         if subject:
-            context.append({"role": "assistant", "content": _SUBJECT_HINT + subject})
+            hint = _SUBJECT_HINT + subject
+            if brief:
+                hint += "\n【上次讨论摘要，仅供理解追问，不作事实依据】" + brief
+            context.append({"role": "assistant", "content": hint})
     context.append(history[-1])
     return context
 
@@ -943,7 +968,7 @@ async def _next_round(messages, llm_messages, memo):
     if not memo and report_scope.trade_followup(query):
         hint = messages[1] if len(messages) >= 3 else {}
         if hint.get("role") == "assistant" and (hint.get("content") or "").startswith(_SUBJECT_HINT):
-            subject = hint["content"][len(_SUBJECT_HINT):]
+            subject = hint["content"][len(_SUBJECT_HINT):].partition("\n")[0]
             if re.fullmatch(r"[0-9]{6}", subject):
                 return _tool_batch([_tool_request(report_scope.RESOLVE, name=subject)])
             if len(_codes_in(subject)) > 1:
