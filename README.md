@@ -645,3 +645,19 @@ curl -s http://127.0.0.1/health
 - 账号恢复与设备管理
 - 更多投资人 persona
 - 自包含 HTML 研报导出
+
+### 财通正式站快速发布
+
+已配置专用发布通道的电脑，在仓库根目录执行以下命令。发布使用当前 Git 提交，不需要推送 GitHub。
+
+```powershell
+python scripts/publish.py --check
+python scripts/publish.py --validate
+python scripts/publish.py
+```
+
+三条命令分别用于查看状态、测试并校验上传包、实际发布。日常发布只需要最后一条。请先提交本次应用改动，确保工作区干净。本地需要 Python、项目虚拟环境、前端依赖、Git 和 OpenSSH。客户端读取用户目录下的 `.ssh/caitong_release.json`，字段为 `host`、`key`、`known_hosts` 和可选的 `proxy_command`。密钥和主机校验文件均保存在本机的 `.ssh` 目录。
+
+发布脚本会执行前后端测试、评测集校验和 Vue 构建，只上传后端、前端及提示词。服务器使用固定基础镜像，检查在途任务、备份数据库并切换应用容器。切换时会短暂中断访问，服务启动或本机健康检查失败时尝试回退。公网资源核验在切换完成后进行。若本地连接中断，先用 `--check` 查看结果。数据库迁移、基础镜像、依赖和部署配置变更需单独维护。
+
+服务器端 `scripts/deploy/` 下的文件由管理员单独安装在 `/usr/local/libexec/caitong/`，不会由快速发布覆盖。管理员可通过 `journalctl -u caitong-release-<12位提交号>` 排查失败，备份在 `/opt/caitong/releases/<12位提交号>/backup.dump`。发布专用账号没有普通终端权限，但密钥持有者能替换应用代码，应妥善保管。撤销时由管理员移除 `/var/lib/caitong-release/.ssh/authorized_keys` 内对应公钥。到期时重新授权。
