@@ -4,6 +4,7 @@ import os
 import re
 import time
 from .feed_cache import sources
+from .report_scope import normalize_index
 from functools import lru_cache
 
 import requests
@@ -97,7 +98,7 @@ def _suggest(query):
 
 
 def resolve(name):
-    query = name.strip()
+    query = normalize_index(name.strip())
     if not query:
         return {"error": "请输入证券名称或六位代码"}
     records = _directory(_version("stock_list.json"), _version("fund_list.json"))

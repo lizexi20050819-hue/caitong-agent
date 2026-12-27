@@ -152,6 +152,8 @@ def schemas_for(messages):
         available = {row["function"]["name"] for row in TOOL_SCHEMAS}
         if not report_scope.PERSONA.search(query):
             available.discard("role_play_investor")
+    if report_scope.fund_only(query):
+        available &= report_scope.ETF | {report_scope.RESOLVE}
     return [row for row in TOOL_SCHEMAS if row["function"]["name"] in available]
 
 
@@ -163,7 +165,7 @@ def _needs_plan(messages: list[dict[str, Any]]) -> bool:
     tool re-fetches and adds latency.
     """
     user_msg = _latest_user_message(messages)
-    if not user_msg:
+    if not user_msg or report_scope.index_family(user_msg):
         return False
     # Session has tool data → likely a follow-up; skip plan unless it's a
     # long / complex request that genuinely benefits from planning.
@@ -496,21 +498,29 @@ TOOL_TIMEOUTS = {"resolve_stock_code": 6, "get_market_data": 25, "get_valuation"
 
 
 def fresh_context(history):
-    """Preserve full history on disk. Pass only prior topics and observed identities."""
+    """Keep the transcript intact, but never replay old analysis requests as new tasks."""
     if len(history) <= 2:
         return list(history)
-    topics = []
-    for item in history[:-1]:
-        if item.get("role") == "user":
-            topic = re.sub(r"(?<![0-9.])[+-]?(?![0-9]{6}(?![0-9.]))[0-9]+(?:[.][0-9]+)?%?", "…",
-                           str(item.get("content") or "")[:120])
-            topics.append(topic)
-        for snap in (item.get("_evidence") or {}).get("snapshots", []):
-            if re.fullmatch("[0-9]{6}", str(snap.get("code"))):
-                topics.append(snap["code"])
-    return [{"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": "【历史话题，仅用于理解指代，重新取数】" + " / ".join(topics[-10:])},
-            history[-1]]
+    context = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if report_scope.needs_history(_latest_user_message(history)):
+        codes = {}
+        topic = ""
+        for item in reversed(history[:-1]):
+            if item.get("role") == "user":
+                # Fallback for legacy turns without evidence. Do not walk past a
+                # clarification into an older, unrelated stock report.
+                previous = str(item.get("content") or "")[:120]
+                topic = "、".join(sorted(_codes_in(previous))) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous)
+                break
+            for snap in (item.get("_evidence") or {}).get("snapshots", []):
+                code = snap.get("code")
+                if re.fullmatch(r"[0-9]{6}", str(code)):
+                    codes[str(code)] = None
+        subject = "、".join(codes) or topic
+        if subject:
+            context.append({"role": "assistant", "content": "【历史话题，仅用于理解指代，重新取数】" + subject})
+    context.append(history[-1])
+    return context
 
 
 def _tool_call_key(tc: dict) -> str:
@@ -788,6 +798,8 @@ def _after_lookup(query: str, memo: dict[str, str]) -> dict | str | None:
             return None
         if match.get("security_type") not in ("stock", "fund"):
             return None
+        if report_scope.fund_only(query) and match["security_type"] != "fund":
+            return "未匹配到对应的场内基金，请提供 ETF 六位代码或完整名称。"
         targets[match["code"]] = match["security_type"]
     if not targets or len(targets) > 3 or not _codes_in(query).issubset(targets):
         return None
@@ -843,8 +855,64 @@ def _ready_to_write(query: str, memo: dict[str, str]) -> bool:
     return True
 
 
+def _index_clarification(index, memo):
+    """An index can map to many ETFs. Never silently pick the first one."""
+    name = index + "ETF"
+    request = _tool_request(report_scope.RESOLVE, name=name)
+    key = _tool_call_key(request)
+    if key not in memo:
+        return _tool_batch([request])
+    result = json.loads(memo[key])
+    candidates = result.get("candidates") or [result.get("matched")]
+    choices = {}
+    for entry in candidates:
+        if (isinstance(entry, dict) and entry.get("security_type") == "fund"
+                and re.fullmatch(r"\d{6}", str(entry.get("code")))
+                and index in entry.get("name", "")):
+            choices[entry["code"]] = entry["name"]
+    examples = "、".join(f"{label}（{code}）" for code, label in list(choices.items())[:3])
+    return (f"{index} 是指数，不能唯一确定一只 ETF。"
+            + (f"可选的跟踪产品包括 {examples}。" if examples else "")
+            + "请回复要分析的 ETF 六位代码或完整名称。")
+
+
+def _scope_calls(query, response):
+    """Enforce the current turn's fund type and explicit code before any data reads."""
+    message = response["choices"][0]["message"]
+    calls = message.get("tool_calls")
+    if not calls or report_scope.COMPARE.search(query):
+        return response
+    funds = report_scope.fund_only(query)
+    codes = _codes_in(query)
+    restrict_code = len(codes) == 1 and not re.search("和|与|、|以及|分别", query)
+    if not funds and not restrict_code:
+        return response
+    allowed = []
+    for call in calls:
+        fn = call["function"]
+        name = fn["name"]
+        if funds and name not in report_scope.ETF | {report_scope.RESOLVE}:
+            continue
+        if restrict_code and (name in evidence.LABELS or name == report_scope.RESOLVE):
+            try:
+                args = json.loads(fn["arguments"])
+                if name == report_scope.RESOLVE:
+                    fn["arguments"] = json.dumps({"name": next(iter(codes))})
+                elif evidence.security_code(name, args) not in codes:
+                    continue
+            except (ValueError, TypeError, AttributeError, KeyError):
+                continue
+        allowed.append(call)
+    if not allowed:
+        return "未能确认本轮查询对象，请提供要分析的证券全名或六位代码。"
+    message["tool_calls"] = allowed
+    return response
+
+
 async def _next_round(messages, llm_messages, memo):
     query = _latest_user_message(messages)
+    if index := report_scope.index_family(query):
+        return _index_clarification(index, memo)
     if not memo and len(_codes_in(query)) == 1 and report_scope.menu(query) and not report_scope.COMPARE.search(query):
         code = next(iter(_codes_in(query)))
         # Only skip model selection for an explicitly supplied single code. Resolve its type first.
@@ -858,7 +926,8 @@ async def _next_round(messages, llm_messages, memo):
     batch = _after_lookup(query, memo)
     if batch is not None:
         return batch
-    return await _call_llm_async(llm_messages, schemas_for(messages))
+    response = await _call_llm_async(llm_messages, schemas_for(messages))
+    return _scope_calls(query, response)
 
 
 async def _finish_direct(messages, instruction):

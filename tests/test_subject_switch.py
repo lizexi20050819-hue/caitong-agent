@@ -1,0 +1,101 @@
+"""A new subject must not re-run or re-save the previous report."""
+import asyncio
+import json
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from backend.app.services import agent, evidence, report_scope
+from backend.app.services.run_context import RunContext, current_run
+
+
+def transcript(question):
+    return [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "分析宇通客车"},
+        {"role": "assistant", "content": "宇通客车第一份报告",
+         "_evidence": {"snapshots": [{"code": "600066"}] * 4}},
+        {"role": "user", "content": question},
+    ]
+
+
+@pytest.mark.parametrize("query", [
+    "分析中证两千", "中证2000ETF", "分析贵州茅台", "贵州茅台的估值呢？", "分析 563300",
+    "换成沪深三百", "看看中证五百", "宁德时代怎么样", "对比贵州茅台和比亚迪",
+])
+def test_new_question_starts_clean(query):
+    history = transcript(query)
+    assert agent.fresh_context(history) == [{"role": "system", "content": agent.SYSTEM_PROMPT}, history[-1]]
+    assert history[2]["content"] == "宇通客车第一份报告"
+
+
+@pytest.mark.parametrize("query", ["它的估值呢", "再看看它的现金流", "北向呢？", "和比亚迪对比一下",
+                                   "估值怎么样", "再看看现金流", "现在呢", "与 002594 比较"])
+def test_followup_retains_one_copy_of_subject(query):
+    context = agent.fresh_context(transcript(query))
+    assert context[1]["content"].count("600066") == 1
+    assert "分析宇通客车" not in context[1]["content"]
+
+
+def test_followup_uses_latest_subject_only():
+    history = transcript("分析563300") + [
+        {"role": "assistant", "_evidence": {"snapshots": [{"code": "563300"}]}},
+        {"role": "user", "content": "它的持仓呢？"}]
+    hint = agent.fresh_context(history)[1]["content"]
+    assert "563300" in hint and "600066" not in hint
+
+
+@pytest.mark.parametrize("query", ["分析中证两千", "分析中证二千", "中证 2000 ETF", "分析中证2000指数"])
+def test_index_after_stock_is_only_a_fund_lookup(monkeypatch, query):
+    history = transcript(query)
+    choices = [{"name": "中证2000ETF" + label, "security_type": "fund", "code": code}
+               for label, code in [("华泰柏瑞", "563300"), ("南方", "159531")]]
+    lookup = AsyncMock(return_value={"matched": None, "candidates": choices})
+    monkeypatch.setitem(agent.TOOL_MAP, "resolve_stock_code", Mock(ainvoke=lookup))
+    monkeypatch.setattr(agent, "_call_llm_async", AsyncMock(side_effect=AssertionError("unexpected LLM")))
+    save = AsyncMock()
+    monkeypatch.setattr(agent, "async_save_session", save)
+
+    async def exercise():
+        ctx = RunContext("test", "cid", "guest")
+        token = current_run.set(ctx)
+        try:
+            events = [e async for e in agent._run_chat_loop_stream("cid", history)]
+            assert events[-1]["event"] == "done"
+            data = events[-1]["data"]
+            evidence.attach(ctx, data)
+            assert data["tools_used"] == ["resolve_stock_code"]
+            assert "563300" in data["response"] and "159531" in data["response"]
+            assert "宇通" not in str(data) and "600066" not in str(data)
+            lookup.assert_awaited_once_with({"name": "中证2000ETF"})
+            saved = save.await_args.args[1]
+            assert saved[:4] == history and saved[-1]["content"] == data["response"]
+        finally:
+            current_run.reset(token)
+    asyncio.run(exercise())
+
+
+def test_fund_only_stops_wrong_stock_even_if_model_requests_it():
+    calls = [agent._tool_request("get_financials", ticker="600066"),
+             agent._tool_request("get_etf_info", code="159531"),
+             agent._tool_request("get_etf_performance", code="563300")]
+    result = agent._scope_calls("详细分析中证2000ETF（563300）", agent._tool_batch(calls))
+    assert result["choices"][0]["message"]["tool_calls"] == calls[2:]
+    assert report_scope.index_family("中证2000ETF华泰柏瑞") is None
+    assert report_scope.index_family("分析中证2000ETF（563300）") is None
+    assert "get_financials" not in report_scope.menu("分析中证两千")
+    assert agent._scope_calls("对比宇通客车和563300", agent._tool_batch(calls))["choices"][0]["message"]["tool_calls"] == calls
+
+
+def test_code_answer_after_clarification_uses_fund_tools_only():
+    history = transcript("分析中证两千") + [
+        {"role": "assistant", "content": "请提供六位代码"}, {"role": "user", "content": "563300"}]
+    messages = agent.fresh_context(history)
+    response = asyncio.run(agent._next_round(messages, messages, {}))
+    call, = response["choices"][0]["message"]["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"name": "563300"}
+    memo = {agent._tool_call_key(call): json.dumps({"matched": {"security_type": "fund", "code": "563300"}})}
+    batch = asyncio.run(agent._next_round(messages, messages, memo))
+    calls = batch["choices"][0]["message"]["tool_calls"]
+    assert {c["function"]["name"] for c in calls} == {"get_etf_info", "get_etf_performance"}
+    assert all(json.loads(c["function"]["arguments"]) == {"code": "563300"} for c in calls)
