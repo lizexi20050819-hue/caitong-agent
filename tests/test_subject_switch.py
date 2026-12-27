@@ -22,6 +22,7 @@ def transcript(question):
 @pytest.mark.parametrize("query", [
     "分析中证两千", "中证2000ETF", "分析贵州茅台", "贵州茅台的估值呢？", "分析 563300",
     "换成沪深三百", "看看中证五百", "宁德时代怎么样", "对比贵州茅台和比亚迪",
+    "比亚迪现在是个好买点吗", "600519 值得长期持有吗", "中证500ETF适合入手吗",
 ])
 def test_new_question_starts_clean(query):
     history = transcript(query)
@@ -30,7 +31,9 @@ def test_new_question_starts_clean(query):
 
 
 @pytest.mark.parametrize("query", ["它的估值呢", "再看看它的现金流", "北向呢？", "和比亚迪对比一下",
-                                   "估值怎么样", "再看看现金流", "现在呢", "与 002594 比较"])
+                                   "估值怎么样", "再看看现金流", "现在呢", "与 002594 比较",
+                                   "现在是个好买点吗", "现在适合买入吗？", "能不能买", "值得长期持有吗",
+                                   "还能涨吗", "为什么？", "那风险大不大", "什么时候可以入手"])
 def test_followup_retains_one_copy_of_subject(query):
     context = agent.fresh_context(transcript(query))
     assert context[1]["content"].count("600066") == 1
@@ -43,6 +46,66 @@ def test_followup_uses_latest_subject_only():
         {"role": "user", "content": "它的持仓呢？"}]
     hint = agent.fresh_context(history)[1]["content"]
     assert "563300" in hint and "600066" not in hint
+
+
+def test_followup_recovers_after_text_only_turn_but_never_crosses_switch():
+    history = transcript("现在是个好买点吗") + [
+        {"role": "assistant", "content": "请先说明股票代码，例如600519"},
+        {"role": "user", "content": "那现在可以买吗？"}]
+    hint = agent.fresh_context(history)[1]["content"]
+    assert "600066" in hint and "600519" not in hint
+    history[3]["content"] = "换成比亚迪"
+    hint = agent.fresh_context(history)[1]["content"]
+    assert "比亚迪" in hint and "600066" not in hint
+    history[3]["content"] = "分析中证2000ETF"
+    history[4]["_evidence"] = {"snapshots": [{"tool": "resolve_stock_code", "code": ""}]}
+    assert "600066" not in agent.fresh_context(history)[1]["content"]
+
+
+def test_timing_after_comparison_asks_which_stock():
+    history = transcript("现在是个好买点吗")
+    history[2]["_evidence"]["snapshots"].append({"code": "002594"})
+    messages = agent.fresh_context(history)
+    answer = asyncio.run(agent._next_round(messages, messages, {}))
+    assert "600066" in answer and "002594" in answer and "哪一只" in answer
+
+
+def test_buy_point_followup_refreshes_data_and_keeps_transcript(monkeypatch):
+    history = transcript("现在是个好买点吗")
+    history[2]["content"] = "旧股价123.45，上一轮报告"
+    lookup = {"matched": {"name": "宇通客车", "code": "600066", "security_type": "stock"}}
+    responses = {"resolve_stock_code": lookup, "get_market_data": {"最新价": 18.3},
+                 "get_valuation": {"PE(TTM)": 13.8}, "get_financials": {"ROE(%)": 15.2}}
+    tools = {name: AsyncMock(return_value=value) for name, value in responses.items()}
+    for name, call in tools.items():
+        monkeypatch.setitem(agent.TOOL_MAP, name, Mock(ainvoke=call))
+    monkeypatch.setattr(agent, "_call_llm_async", AsyncMock(side_effect=AssertionError("unexpected LLM")))
+    save = AsyncMock()
+    monkeypatch.setattr(agent, "async_save_session", save)
+
+    async def stream(messages, **kwargs):
+        content = json.dumps(messages, ensure_ascii=False)
+        assert "旧股价" not in content and "上一轮报告" not in content
+        assert "现在是个好买点吗" in content and "宇通客车" in content and "18.3" in content
+        yield {"choices": [{"delta": {"content": "宇通客车（600066）本次分析"}, "finish_reason": "stop"}]}
+
+    async def run():
+        monkeypatch.setattr(agent, "async_stream_llm", stream)
+        ctx = RunContext("test", "cid", "guest")
+        token = current_run.set(ctx)
+        try:
+            events = [e async for e in agent._run_chat_loop_stream("cid", history)]
+            assert events[-1]["event"] == "done"
+            tools["resolve_stock_code"].assert_awaited_once_with({"name": "600066"})
+            for name in ("get_market_data", "get_valuation", "get_financials"):
+                tools[name].assert_awaited_once_with({"ticker": "600066"})
+            saved = save.await_args.args[1]
+            assert saved[:4] == history and saved[-1]["content"].startswith("宇通客车")
+            assert "【历史话题" not in str(saved)
+        finally:
+            current_run.reset(token)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("query", ["分析中证两千", "分析中证二千", "中证 2000 ETF", "分析中证2000指数"])

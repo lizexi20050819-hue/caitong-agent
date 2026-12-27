@@ -509,28 +509,40 @@ TOOL_TIMEOUTS = {"resolve_stock_code": 6, "get_market_data": 25, "get_valuation"
                  "get_etf_holdings": 30, "role_play_investor": 32}
 
 
+_SUBJECT_HINT = "【历史话题，仅用于理解指代，重新取数】"
+
+
+def _previous_subject(history):
+    """Cross text-only follow-ups, never a change of security or unresolved lookup."""
+    codes = {}
+    unresolved = False
+    for item in reversed(history[:-1]):
+        if item.get("role") == "user":
+            if codes:
+                return "、".join(codes)
+            previous = str(item.get("content") or "")
+            if unresolved or not report_scope.implicit_subject(previous):
+                # Older sessions may have only the question. Do not replay a prior answer or price.
+                return "、".join(sorted(_codes_in(previous))) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous[:120])
+            continue
+        for snap in (item.get("_evidence") or {}).get("snapshots", []):
+            code = str(snap.get("code"))
+            if re.fullmatch(r"[0-9]{6}", code):
+                codes[code] = None
+            elif snap.get("tool") == report_scope.RESOLVE:
+                unresolved = True
+    return "、".join(codes)
+
+
 def fresh_context(history):
     """Keep the transcript intact, but never replay old analysis requests as new tasks."""
     if len(history) <= 2:
         return list(history)
     context = [{"role": "system", "content": SYSTEM_PROMPT}]
     if report_scope.needs_history(_latest_user_message(history)):
-        codes = {}
-        topic = ""
-        for item in reversed(history[:-1]):
-            if item.get("role") == "user":
-                # Fallback for legacy turns without evidence. Do not walk past a
-                # clarification into an older, unrelated stock report.
-                previous = str(item.get("content") or "")[:120]
-                topic = "、".join(sorted(_codes_in(previous))) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous)
-                break
-            for snap in (item.get("_evidence") or {}).get("snapshots", []):
-                code = snap.get("code")
-                if re.fullmatch(r"[0-9]{6}", str(code)):
-                    codes[str(code)] = None
-        subject = "、".join(codes) or topic
+        subject = _previous_subject(history)
         if subject:
-            context.append({"role": "assistant", "content": "【历史话题，仅用于理解指代，重新取数】" + subject})
+            context.append({"role": "assistant", "content": _SUBJECT_HINT + subject})
     context.append(history[-1])
     return context
 
@@ -926,6 +938,16 @@ async def _next_round(messages, llm_messages, memo):
     query = _latest_user_message(messages)
     if index := report_scope.index_family(query):
         return _index_clarification(index, memo)
+    # A price-timing question about one previously identified security must get
+    # fresh data even if the model would otherwise answer without calling tools.
+    if not memo and report_scope.trade_followup(query):
+        hint = messages[1] if len(messages) >= 3 else {}
+        if hint.get("role") == "assistant" and (hint.get("content") or "").startswith(_SUBJECT_HINT):
+            subject = hint["content"][len(_SUBJECT_HINT):]
+            if re.fullmatch(r"[0-9]{6}", subject):
+                return _tool_batch([_tool_request(report_scope.RESOLVE, name=subject)])
+            if len(_codes_in(subject)) > 1:
+                return f"上轮涉及多个标的（{subject}），请告诉我这次想看哪一只。"
     if not memo and len(_codes_in(query)) == 1 and report_scope.menu(query) and not report_scope.COMPARE.search(query):
         code = next(iter(_codes_in(query)))
         # Only skip model selection for an explicitly supplied single code. Resolve its type first.

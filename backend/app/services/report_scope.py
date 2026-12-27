@@ -24,7 +24,8 @@ _FUND = {
     "get_etf_holdings": r"持有|持仓|重仓|成分|集中度|行业",
     "get_etf_performance": r"走势|表现|收益|波动|涨跌|回撤|涨了|跌了",
 }
-_GENERAL = re.compile("全面|综合|整体|值得|投资价值|买入|能买吗|卖出|二选一|哪个好|如何选择|对比|比较")
+_TRADE = re.compile("买点|卖点|买入|卖出|入手|入场|进场|上车|建仓|加仓|减仓|出手|止盈|止损|持有|买|卖")
+_GENERAL = re.compile("全面|综合|整体|值得|投资价值|买入|买点|卖点|能买|能卖|卖出|入手|入场|二选一|哪个好|如何选择|对比|比较")
 _INDEX = re.compile(r"(?:沪深\s*(?:三百|300)|中证\s*(?:五百|一千|两千|二千|500|1000|2000)|"
                     r"上证\s*(?:五十|50)|科创\s*(?:五十|50))(?!\d)")
 _NUMERALS = {"三百": "300", "五百": "500", "一千": "1000", "两千": "2000", "二千": "2000", "五十": "50"}
@@ -58,6 +59,33 @@ def index_family(query: str) -> str | None:
     return None
 
 
+# Match whole phrases before particles such as 买、什么、的. Any unmatched
+# name (even a short one) prevents automatically binding a previous code.
+_FOLLOWUP_WORDS = re.compile(
+    r"为什么|什么时候|怎么回事|怎么办|怎么看|怎么判断|怎么理解|什么意思|多少钱|"
+    r"是不是|有没有|能不能|可不可以|适不适合|值不值得|要不要|该不该|好不好|贵不贵|大不大|高不高|"
+    r"你觉得|你认为|请问|请|帮我|继续|再|看看|看下|查一?下|分析|一下|补充|讲讲|说说|重点|详细|解释|具体|"
+    r"近期|最近|近|过去|现在|目前|当前|最新|今天|今年|去年|短期|长期|短线|长线|后续|之后|接下来|"
+    r"[一二三四五六十两\d]+[日天月年季度]|"
+    r"怎么样|如何|多少|还有|哪些|什么|有无|是否|值得|适合|合适|可以|应该|投资价值|机会|时机|时候|价位|"
+    r"涨|跌|空间|潜力|理由|原因|给出|风险|业绩|展望|前景|增速|"
+    r"它|这只股(?:票)?|这个|这家|该股|那|还|能|会|要|不|是|个|好|大|高|低|贵|便宜|了|的|呢|吧|吗|啊|么|和|与|"
+    r"[，,。？?、！!\s]")
+_METRICS = re.compile("|".join((*_STOCK.values(), *_FUND.values(), "PE|PB|市盈率|市净率")), re.I)
+
+
+def implicit_subject(query: str) -> bool:
+    """True only when the entire question consists of known follow-up language."""
+    if not query.strip() or _INDEX.search(query) or re.search(r"\d{6}", query):
+        return False
+    rest = _METRICS.sub("", _TRADE.sub("", query))
+    return not _FOLLOWUP_WORDS.sub("", rest)
+
+
+def trade_followup(query: str) -> bool:
+    return bool(_TRADE.search(query)) and implicit_subject(query)
+
+
 def needs_history(query: str) -> bool:
     """Only carry a prior subject into an elliptical follow-up or comparison."""
     if COMPARE.search(query) or re.search(r"相比|比起来|两者|这两只", query):
@@ -70,15 +98,7 @@ def needs_history(query: str) -> bool:
         return False
     if re.search(r"它|这(?:家|个|只|支|款)|该(?:股|公司|基金|ETF)|这股|上述|刚才|上一[个轮只]|前者|后者|第[一二三123]个", query, re.I):
         return True
-    # Unqualified metrics ("再看看现金流", "估值呢") refer to the last target.
-    # A standalone company/fund name or a new analysis request must start clean.
-    rest = re.sub(r"请|帮我|继续|再|看看|看下|查一?下|分析|一下|补充|讲讲|说说|重点|详细|"
-                  r"近期|最近|近|过去|现在|当前|最新|今天|今年|去年|[一二三四五六十两\d]+[日天月年季度]|"
-                  r"怎么样|如何|多少|还有|哪些|什么|有无|是否|值得|可以|买入|买|卖出|持有|"
-                  r"的|呢|吧|吗|和|与|[，,。？?、\s]", "", query)
-    for pattern in (*_STOCK.values(), *_FUND.values(), r"PE|PB|市盈率|市净率|风险|分红|业绩|北向|展望|前景|增速|理由|原因|给出|为什么"):
-        rest = re.sub(pattern, "", rest, flags=re.I)
-    return not rest
+    return implicit_subject(query)
 
 
 def dimensions(query: str, *, fund: bool) -> set[str] | None:
@@ -97,7 +117,8 @@ def dimensions(query: str, *, fund: bool) -> set[str] | None:
         return None
     if not limited and not fund and (PERSONA.search(query) or re.search("低估|高估|价值陷阱|最大.*风险", query)):
         selected.update(("get_financials", "get_valuation"))
-    overview = (_GENERAL.search(query) or re.search("分析|怎么看|怎么样|风险|评估|诊断|看看", query)
+    overview = (_GENERAL.search(query) or trade_followup(query)
+                or re.search("分析|怎么看|怎么样|风险|评估|诊断|看看", query)
                 or re.fullmatch(r"\s*\d{6}\s*", query))
     if not limited and ((not selected and overview) or re.search("全面|综合|整体", query)):
         selected.update(("get_etf_info", "get_etf_performance") if fund else
