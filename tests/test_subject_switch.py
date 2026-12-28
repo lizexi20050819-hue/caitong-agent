@@ -63,6 +63,17 @@ def catl_report(brief):
             "_evidence": {"snapshots": [{"code": "300750"}] * 3}}
 
 
+def test_audit_notices_do_not_displace_the_previous_explanation():
+    answer = catl_report("公司利润下滑\n- 为什么 竞争激烈\n- 主要风险 负债偏高")
+    original = ("> **含过期缓存，请核对数据日期，不能作为实时行情。**\n\n"
+                "> **数字待复核**  " + "报告写作123.45，采集值为123.40；" * 25 + "\n\n" + answer["content"])
+    answer["content"] = original
+    history = transcript("分析宁德时代") + [answer, {"role": "user", "content": "上面第二条我没看懂"}]
+    last = excerpt(agent.fresh_context(history))["近期"][-1]["答"]
+    assert "过期" in last and "待复核" in last and "第2条 主要风险 负债偏高" in last
+    assert "报告写作" not in last and answer["content"] == original
+
+
 @pytest.mark.parametrize("query", [
     "告诉我能不能买", "请直接告诉我，到底能不能买？", "那跌到多少能买", "如果我已经持有了呢",
 ])

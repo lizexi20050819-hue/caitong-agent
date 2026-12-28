@@ -36,7 +36,14 @@ def _question(text):
 
 def _brief(answer):
     # No tool payloads, chain of thought, old numerical claims or report tables.
-    text = (answer.get("content") or "").strip().removeprefix("## 简明结论").strip()
+    text = (answer.get("content") or "").strip()
+    # evidence.attach prepends numeric audit details before the actual report.
+    # Keep the warning without spending the whole excerpt on stale figures.
+    warnings = []
+    while text.startswith(("> **含过期缓存", "> **数字待复核")):
+        warnings.append("过期" if text.startswith("> **含过期缓存") else "待复核")
+        text = text.partition("\n")[2].lstrip()
+    text = text.removeprefix("## 简明结论").strip()
     text = re.split(r"(?m)^\s*(?:##\s*详细分析|\||~~~|\x60{3})", text, 1)[0]
     text = re.sub(r"[（(]\d{6}[）)]", "", text)
     text = _NUMBER.sub("…", text.replace("**", ""))
@@ -46,7 +53,8 @@ def _brief(answer):
         if line.startswith("- "):
             bullets += 1
             lines[i] = f"第{bullets}条 " + line[2:]
-    return " ".join(lines)
+    prefix = "【" + "、".join(warnings) + "】" if warnings else ""
+    return prefix + " ".join(lines)
 
 
 def _identity(answer):
