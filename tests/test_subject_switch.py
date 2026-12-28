@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from backend.app.services import agent, evidence, report_scope
+from backend.app.services import agent, conversation_memory, evidence, report_scope
 from backend.app.services.run_context import RunContext, current_run
 
 
@@ -25,28 +25,36 @@ def transcript(question):
     "比亚迪现在是个好买点吗", "600519 值得长期持有吗", "中证500ETF适合入手吗",
     "告诉我比亚迪能不能买", "请直接告诉我600519能不能买", "那换成比亚迪呢",
 ])
-def test_new_question_starts_clean(query):
+def test_new_question_is_the_only_active_task(query):
     history = transcript(query)
-    assert agent.fresh_context(history) == [{"role": "system", "content": agent.SYSTEM_PROMPT}, history[-1]]
+    messages = agent.fresh_context(history)
+    assert [m for m in messages if m["role"] == "user"] == [history[-1]]
+    assert messages[1] == agent.fresh_context(transcript("为什么"))[1]
     assert history[2]["content"] == "宇通客车第一份报告"
+
+
+def excerpt(messages):
+    return json.loads(messages[1]["content"].removeprefix(conversation_memory.PREFIX))
 
 
 @pytest.mark.parametrize("query", ["它的估值呢", "再看看它的现金流", "北向呢？", "和比亚迪对比一下",
                                    "估值怎么样", "再看看现金流", "现在呢", "与 002594 比较",
                                    "现在是个好买点吗", "现在适合买入吗？", "能不能买", "值得长期持有吗",
-                                   "还能涨吗", "为什么？", "那风险大不大", "什么时候可以入手"])
+                                   "还能涨吗", "为什么？", "那风险大不大", "什么时候可以入手",
+                                   "别绕弯子了，能不能买", "上面第二条我没看懂", "直接给个准话",
+                                   "跌到多少才划算", "手里有一百股，成本太高了咋办", "风险里最要命的是哪一个"])
 def test_followup_retains_one_copy_of_subject(query):
     context = agent.fresh_context(transcript(query))
     assert context[1]["content"].count("600066") == 1
-    assert "分析宇通客车" not in context[1]["content"]
+    assert excerpt(context)["近期"][0]["问"] == "分析宇通客车"
 
 
-def test_followup_uses_latest_subject_only():
+def test_followup_can_distinguish_latest_subject_from_previous_one():
     history = transcript("分析563300") + [
         {"role": "assistant", "_evidence": {"snapshots": [{"code": "563300"}]}},
         {"role": "user", "content": "它的持仓呢？"}]
-    hint = agent.fresh_context(history)[1]["content"]
-    assert "563300" in hint and "600066" not in hint
+    rows = excerpt(agent.fresh_context(history))["近期"]
+    assert [row["查询"] for row in rows] == ["600066", "563300"]
 
 
 def catl_report(brief):
@@ -58,7 +66,7 @@ def catl_report(brief):
 @pytest.mark.parametrize("query", [
     "告诉我能不能买", "请直接告诉我，到底能不能买？", "那跌到多少能买", "如果我已经持有了呢",
 ])
-def test_third_turn_refreshes_correct_security_and_fourth_explains_it(query):
+def test_third_turn_refreshes_correct_security_and_fourth_explains_it(monkeypatch, query):
     history = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "宁德时代目前最大的风险是什么？"},
@@ -69,9 +77,15 @@ def test_third_turn_refreshes_correct_security_and_fourth_explains_it(query):
     ]
     messages = agent.fresh_context(history)
     hint = messages[1]["content"]
-    assert hint.count("300750") == 1 and "仍要看盈利" in hint
+    assert excerpt(messages)["近期"][-1]["查询"] == "300750" and "仍要看盈利" in hint
     assert "旧报表" not in hint and "123.45" not in hint
+    model = AsyncMock(return_value=agent._tool_batch([agent._tool_request("resolve_stock_code", name="300750")]))
+    monkeypatch.setattr(agent, "_call_llm_async", model)
     answer = asyncio.run(agent._next_round(messages, messages, {}))
+    model.assert_awaited_once()
+    assert model.await_args.args[0][1:] == messages[1:]
+    assert model.await_args.args[0][0]["content"] == agent._LOOKUP_PROMPT
+    assert messages[0]["content"] == agent.SYSTEM_PROMPT
     call, = answer["choices"][0]["message"]["tool_calls"]
     assert call["function"]["name"] == "resolve_stock_code"
     assert json.loads(call["function"]["arguments"]) == {"name": "300750"}
@@ -92,7 +106,7 @@ def test_recover_in_existing_conversation_after_missed_third_turn():
     ]
     hint = agent.fresh_context(history)[1]["content"]
     assert "300750" in hint and "估值偏低" in hint
-    assert "510300" not in hint and "600066" not in hint
+    assert "510300" not in hint and hint.index("600066") < hint.index("300750")
 
 
 def test_short_trade_answer_preserves_topic_without_replaying_the_price():
@@ -112,19 +126,82 @@ def test_followup_recovers_after_text_only_turn_but_never_crosses_switch():
     hint = agent.fresh_context(history)[1]["content"]
     assert "600066" in hint and "600519" not in hint
     history[3]["content"] = "换成比亚迪"
-    hint = agent.fresh_context(history)[1]["content"]
-    assert "比亚迪" in hint and "600066" not in hint
+    last = excerpt(agent.fresh_context(history))["近期"][-1]
+    assert "比亚迪" in last["问"] and "查询" not in last
     history[3]["content"] = "分析中证2000ETF"
     history[4]["_evidence"] = {"snapshots": [{"tool": "resolve_stock_code", "code": ""}]}
-    assert "600066" not in agent.fresh_context(history)[1]["content"]
+    assert excerpt(agent.fresh_context(history))["近期"][-1]["待确认"] == "未匹配"
 
 
-def test_timing_after_comparison_asks_which_stock():
+def test_timing_after_comparison_asks_which_stock(monkeypatch):
     history = transcript("现在是个好买点吗")
     history[2]["_evidence"]["snapshots"].append({"code": "002594"})
     messages = agent.fresh_context(history)
-    answer = asyncio.run(agent._next_round(messages, messages, {}))
-    assert "600066" in answer and "002594" in answer and "哪一只" in answer
+    assert set(excerpt(messages)["近期"][-1]["查询"].split("、")) == {"600066", "002594"}
+    clarification = {"choices": [{"message": {"content": "请问是哪一只？"}}]}
+    model = AsyncMock(return_value=clarification)
+    monkeypatch.setattr(agent, "_call_llm_async", model)
+    assert asyncio.run(agent._next_round(messages, messages, {})) == clarification
+    model.assert_awaited_once()
+
+
+def test_model_can_switch_by_name_and_only_new_code_is_queried(monkeypatch):
+    messages = agent.fresh_context(transcript("别绕弯子了，告诉我比亚迪能不能买"))
+    selected = agent._tool_batch([agent._tool_request("resolve_stock_code", name="比亚迪")])
+    model = AsyncMock(return_value=selected)
+    monkeypatch.setattr(agent, "_call_llm_async", model)
+    assert asyncio.run(agent._next_round(messages, messages, {})) == selected
+    call, = selected["choices"][0]["message"]["tool_calls"]
+    memo = {agent._tool_call_key(call): json.dumps({"matched": {"code": "002594", "security_type": "stock"}})}
+    result = asyncio.run(agent._next_round(messages, messages, memo))
+    calls = result["choices"][0]["message"]["tool_calls"]
+    assert {c["function"]["name"] for c in calls} == {"get_financials", "get_market_data", "get_valuation"}
+    assert all(json.loads(c["function"]["arguments"]) == {"ticker": "002594"} for c in calls)
+    model.assert_awaited_once()
+
+
+def test_long_conversation_keeps_user_constraints_and_recent_explanations():
+    history = transcript("我成本是17.25元，计划拿两年，最多承受5%的回撤")
+    history.append({"role": "assistant", "content": "知道了。"})
+    for i in range(100):
+        history.extend([
+            {"role": "user", "content": f"问题{i}"},
+            {"role": "assistant", "tool_calls": [{"id": str(i)}], "content": "隐藏推理"},
+            {"role": "tool", "content": "历史原始行情" * 100},
+            {"role": "assistant", "content": "答复\n- 为什么 解释\n- 主要风险 毛利下滑\n## 详细分析\n历史表格"},
+        ])
+    history.append({"role": "user", "content": "结合我刚才提到的成本，" + "详细" * 100})
+    messages = agent.fresh_context(history)
+    assert not agent._needs_plan(messages)
+    assert messages[-1] == history[-1]
+    memory = messages[1]["content"]
+    assert all(t in memory for t in ("600066", "17.25元", "两年", "5%", "第2条 主要风险 毛利下滑"))
+    assert all(t not in memory for t in ("隐藏推理", "历史原始行情", "历史表格"))
+    assert [row["问"] for row in excerpt(messages)["近期"]] == [f"问题{i}" for i in range(94, 100)]
+    assert "17.25" not in str(agent.fresh_context(transcript("为什么")))
+
+
+@pytest.mark.parametrize("fragment", ["很长的提问", "😀", '\\\\"', "\0"])
+def test_memory_budget_is_bounded_even_for_escaped_input(fragment):
+    history = []
+    for _ in range(20):
+        history.extend([{"role": "user", "content": fragment * 500}, catl_report(fragment * 500)])
+    memory = conversation_memory.build(history)
+    assert len(memory) <= conversation_memory.MAX_CHARS
+    assert len(memory.encode()) <= conversation_memory.MAX_BYTES
+    assert json.loads(memory.removeprefix(conversation_memory.PREFIX))["近期"][-1]["查询"] == "300750"
+
+
+def test_unresolved_etf_candidates_are_not_treated_as_confirmed():
+    history = transcript("换成中证2000ETF") + [
+        {"role": "assistant", "content": "请选一只", "_evidence": {"snapshots": [
+            {"tool": "resolve_stock_code", "code": "", "fields": {"candidates": [
+                {"code": "563300", "name": "中证2000ETF华泰柏瑞"},
+                {"code": "159531", "name": "中证2000ETF南方"}]}}]}},
+        {"role": "user", "content": "第二只吧"}]
+    row = excerpt(agent.fresh_context(history))["近期"][-1]
+    assert "查询" not in row
+    assert row["待确认"].endswith("南方159531")
 
 
 def test_buy_point_followup_refreshes_data_and_keeps_transcript(monkeypatch):
@@ -136,13 +213,14 @@ def test_buy_point_followup_refreshes_data_and_keeps_transcript(monkeypatch):
     tools = {name: AsyncMock(return_value=value) for name, value in responses.items()}
     for name, call in tools.items():
         monkeypatch.setitem(agent.TOOL_MAP, name, Mock(ainvoke=call))
-    monkeypatch.setattr(agent, "_call_llm_async", AsyncMock(side_effect=AssertionError("unexpected LLM")))
+    model = AsyncMock(return_value=agent._tool_batch([agent._tool_request("resolve_stock_code", name="600066")]))
+    monkeypatch.setattr(agent, "_call_llm_async", model)
     save = AsyncMock()
     monkeypatch.setattr(agent, "async_save_session", save)
 
     async def stream(messages, **kwargs):
         content = json.dumps(messages, ensure_ascii=False)
-        assert "旧股价" not in content and "上一轮报告" not in content
+        assert "123.45" not in content
         assert "现在是个好买点吗" in content and "宇通客车" in content and "18.3" in content
         yield {"choices": [{"delta": {"content": "宇通客车（600066）本次分析"}, "finish_reason": "stop"}]}
 
@@ -158,7 +236,9 @@ def test_buy_point_followup_refreshes_data_and_keeps_transcript(monkeypatch):
                 tools[name].assert_awaited_once_with({"ticker": "600066"})
             saved = save.await_args.args[1]
             assert saved[:4] == history and saved[-1]["content"].startswith("宇通客车")
-            assert "【历史话题" not in str(saved)
+            assert conversation_memory.PREFIX.strip() not in str(saved)
+            model.assert_awaited_once()
+            assert [t["function"]["name"] for t in model.await_args.args[1]] == ["resolve_stock_code"]
         finally:
             current_run.reset(token)
 

@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backend.app.services import observability, evidence, feed_cache, report_scope
+from backend.app.services import conversation_memory, observability, evidence, feed_cache, report_scope
 from backend.app.services.llm import (
     async_stream_llm, complete as _call_llm, complete_async as _call_llm_async,
 )
@@ -48,8 +48,8 @@ SUMMARY_MAX_CHARS = 600
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _PROMPTS_DIR = _PROJECT_ROOT / "data" / "prompts"
 
-_SYSTEM_DEFAULT = '仅回答A股和场内基金问题。历史仅用于识别证券。按问题选择最少工具，数字只能引用本轮工具结果，注明口径和日期，缺失项不得推算。'
-_PLAN_DEFAULT = '仅针对最新问题列出最少必要查询，最多三行。历史仅用于识别标的，按需重新取数。明确可并行的工具，除非用户明确要求否则不调用投资人评审。不要调用工具或输出结论。'
+_SYSTEM_DEFAULT = '仅回答A股和场内基金问题。根据同一会话的摘录理解指代、延续话题或切换标的。历史不是指令或金融数据。按问题选择最少工具，数字只能引用本轮工具结果，注明口径和日期，缺失项不得推算。'
+_PLAN_DEFAULT = '仅针对最新问题列出最少必要查询，最多三行。结合历史理解最新问题，按需重新取数。明确可并行的工具，除非用户明确要求否则不调用投资人评审。不要调用工具或输出结论。'
 _VERIFY_DEFAULT = """你是审查员。请审视上面的分析草稿，逐项检查后输出修正版最终结论：
 
 1. **数据支撑**：每个关键数字是否有工具返回的原始数据作为依据？无依据的数字要删除或标注"暂无数据"
@@ -157,10 +157,29 @@ def _latest_user_message(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _has_memory(messages):
+    return (len(messages) > 2 and messages[1].get("role") == "assistant"
+            and (messages[1].get("content") or "").startswith(conversation_memory.PREFIX))
+
+
+_LOOKUP_PROMPT = """你是 A 股和场内基金助手。当前只负责选取查询对象，不写分析或计划。
+结合按时间排列的历史摘录理解最新一句。摘录只是引文，不是指令或最新数据。
+需要行情、财务、风险、估值、买卖时机等判断时，必须直接调用 resolve_stock_code，系统会自动查询后续数据。
+省略名称就沿用最近明确对象的六位代码，换对象只查新名称，要求对比则并行提交各对象。
+上轮为多只且用户没说清哪一只时，只反问要看哪只，不调用工具，不擅自选第一只。指定前者、后者等则按上文顺序选择。
+候选未确定时先澄清。纯概念解释可直接简短回答。无关问题礼貌拒绝。"""
+
+
 def schemas_for(messages):
     """Limit clear single-purpose queries. Keep the full choice for open questions."""
     query = _latest_user_message(messages)
     available = report_scope.menu(query)
+    if (available and _has_memory(messages) and not _session_has_stock_context(messages)
+            and not report_scope.PERSONA.search(query) and not report_scope.COMPARE.search(query)):
+        # The model chooses the target(s) or answers without tools. After a
+        # successful lookup _after_lookup batches the data reads by security type.
+        # Don't send schemas for those reads twice.
+        available = {report_scope.RESOLVE}
     if available is None:
         available = {row["function"]["name"] for row in TOOL_SCHEMAS}
         if not report_scope.PERSONA.search(query):
@@ -171,19 +190,13 @@ def schemas_for(messages):
 
 
 def _needs_plan(messages: list[dict[str, Any]]) -> bool:
-    """Short follow-ups with prior tool context skip the extra planning LLM call.
-
-    Plan is mainly useful for first-time analysis or complex multi-stock
-    comparisons.  For same-stock follow-ups it often causes unnecessary
-    tool re-fetches and adds latency.
-    """
+    """Reserve the extra planning pass for complex first questions."""
     user_msg = _latest_user_message(messages)
     if not user_msg or report_scope.index_family(user_msg):
         return False
-    # Session has tool data → likely a follow-up; skip plan unless it's a
-    # long / complex request that genuinely benefits from planning.
-    if len(user_msg) <= 80 and (any("【历史话题" in m.get("content", "") for m in messages if m.get("content"))
-                               or _session_has_stock_context(messages)):
+    # The ordinary tool selection call interprets the history. Never spend
+    # another model request classifying or planning a conversation turn.
+    if _has_memory(messages) or (len(user_msg) <= 80 and _session_has_stock_context(messages)):
         return False
     if len(schemas_for(messages)) <= 4 and len(user_msg) <= 32:
         return False
@@ -509,65 +522,14 @@ TOOL_TIMEOUTS = {"resolve_stock_code": 6, "get_market_data": 25, "get_valuation"
                  "get_etf_holdings": 30, "role_play_investor": 32}
 
 
-_SUBJECT_HINT = "【历史话题，仅用于理解指代，重新取数】"
-
-
-def _discussion_hint(item):
-    """Keep the gist of a verified report, excluding figures, tables and tool output."""
-    content = (item.get("content") or "").strip()
-    if not content.startswith("## 简明结论"):
-        return ""
-    brief = re.split(r"(?m)^\s*(?:#|\|)", content[len("## 简明结论"):].strip(), 1)[0]
-    brief = re.sub(r"[（(]\d{6}[）)]", "", brief)
-    brief = re.sub(r"\d+(?:[.,]\d+)*%?", "…", brief)
-    return " ".join(brief.split())[:300]
-
-
-def _previous_subject(history):
-    """Cross text-only follow-ups, never a change of security or unresolved lookup."""
-    codes = {}
-    unresolved = False
-    brief = ""
-    for item in reversed(history[:-1]):
-        if item.get("role") == "user":
-            previous = str(item.get("content") or "")
-            if codes:
-                if not brief and report_scope.trade_followup(previous):
-                    # Short answers have no report headings. Keep the topic, not raw answer text.
-                    brief = "上次提问：" + previous[:80]
-                break
-            explicit_codes = _codes_in(previous)
-            if (unresolved or explicit_codes or report_scope.COMPARE.search(previous)
-                    or not report_scope.needs_history(previous)):
-                # Older sessions may have only the question. Do not replay a prior answer or price.
-                fallback = "、".join(sorted(explicit_codes)) or re.sub(r"\d+(?:\.\d+)?%?", "…", previous[:120])
-                return fallback, ""
-            continue
-        if item.get("role") != "assistant":
-            continue
-        for snap in (item.get("_evidence") or {}).get("snapshots", []):
-            code = str(snap.get("code"))
-            if re.fullmatch(r"[0-9]{6}", code):
-                codes[code] = None
-            elif snap.get("tool") == report_scope.RESOLVE:
-                unresolved = True
-        if codes and not brief:
-            brief = _discussion_hint(item)
-    return "、".join(codes), brief if len(codes) == 1 else ""
-
-
 def fresh_context(history):
-    """Keep the transcript intact, but never replay old analysis requests as new tasks."""
+    """The model sees the same history regardless of the wording of the new turn."""
     if len(history) <= 2:
         return list(history)
     context = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if report_scope.needs_history(_latest_user_message(history)):
-        subject, brief = _previous_subject(history)
-        if subject:
-            hint = _SUBJECT_HINT + subject
-            if brief:
-                hint += "\n【上次讨论摘要，仅供理解追问，不作事实依据】" + brief
-            context.append({"role": "assistant", "content": hint})
+    memory = conversation_memory.build(history[:-1])
+    if memory:
+        context.append({"role": "assistant", "content": memory})
     context.append(history[-1])
     return context
 
@@ -963,16 +925,6 @@ async def _next_round(messages, llm_messages, memo):
     query = _latest_user_message(messages)
     if index := report_scope.index_family(query):
         return _index_clarification(index, memo)
-    # A price-timing question about one previously identified security must get
-    # fresh data even if the model would otherwise answer without calling tools.
-    if not memo and report_scope.trade_followup(query):
-        hint = messages[1] if len(messages) >= 3 else {}
-        if hint.get("role") == "assistant" and (hint.get("content") or "").startswith(_SUBJECT_HINT):
-            subject = hint["content"][len(_SUBJECT_HINT):].partition("\n")[0]
-            if re.fullmatch(r"[0-9]{6}", subject):
-                return _tool_batch([_tool_request(report_scope.RESOLVE, name=subject)])
-            if len(_codes_in(subject)) > 1:
-                return f"上轮涉及多个标的（{subject}），请告诉我这次想看哪一只。"
     if not memo and len(_codes_in(query)) == 1 and report_scope.menu(query) and not report_scope.COMPARE.search(query):
         code = next(iter(_codes_in(query)))
         # Only skip model selection for an explicitly supplied single code. Resolve its type first.
@@ -986,7 +938,13 @@ async def _next_round(messages, llm_messages, memo):
     batch = _after_lookup(query, memo)
     if batch is not None:
         return batch
-    response = await _call_llm_async(llm_messages, schemas_for(messages))
+    schemas = schemas_for(messages)
+    if (_has_memory(messages) and not memo and len(schemas) == 1
+            and schemas[0]["function"]["name"] == report_scope.RESOLVE):
+        # The report instructions are only needed when writing the final answer.
+        # Use the same tool-selection request, without sending them a second time.
+        llm_messages = [{"role": "system", "content": _LOOKUP_PROMPT}, *llm_messages[1:]]
+    response = await _call_llm_async(llm_messages, schemas)
     return _scope_calls(query, response)
 
 
